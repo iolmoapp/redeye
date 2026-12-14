@@ -1,11 +1,16 @@
 name: Build & Release RedEye
 
 on:
-  push:
+  pull_request:
     branches: [main]
+  push:
     tags:
       - 'v*'
   workflow_dispatch:
+
+concurrency:
+  group: redeye-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -15,7 +20,7 @@ jobs:
     name: macOS (Universal arm64 + x86_64)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build macOS Universal App, DMG, and ZIP
         run: |
           chmod +x macos/build.sh
@@ -26,7 +31,7 @@ jobs:
           OUT=$(./macos/build/RedEye.app/Contents/MacOS/RedEye --check)
           echo "$OUT"
           echo "$OUT" | grep -q '"heroIconOk":true'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: redeye-macos
           path: |
@@ -41,8 +46,8 @@ jobs:
       matrix:
         rid: [win-x64, win-arm64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '8.0.x'
       - name: Build Windows single-file executable
@@ -57,7 +62,7 @@ jobs:
           $json = Get-Content win-check.json -Raw
           Write-Host "Windows self-check: $json"
           if ($json -notmatch '"platform":"windows"') { throw "Unexpected check output: $json" }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: redeye-windows-${{ matrix.rid }}
           path: dist/RedEye-Windows-*.exe
@@ -74,7 +79,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-22.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install GTK3 & AppIndicator dev headers
         run: |
           sudo apt-get update
@@ -89,7 +94,7 @@ jobs:
           OUT=$(/usr/bin/redeye --check)
           echo "$OUT"
           echo "$OUT" | grep -q '"iconsOk":true'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: redeye-linux-${{ matrix.arch }}
           path: |
@@ -102,7 +107,7 @@ jobs:
     needs: [build-macos, build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           merge-multiple: true
