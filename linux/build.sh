@@ -47,7 +47,7 @@ cp "$BUILD_DIR/redeye" "$DEB_ROOT/usr/bin/redeye"
 cp "$LINUX_DIR/packaging/redeye.desktop" "$DEB_ROOT/usr/share/applications/redeye.desktop"
 cp "$ROOT_DIR/assets/icons/tray-awake.png" "$DEB_ROOT/usr/share/redeye/icons/tray-awake.png"
 cp "$ROOT_DIR/assets/icons/tray-normal.png" "$DEB_ROOT/usr/share/redeye/icons/tray-normal.png"
-cp "$ROOT_DIR/assets/icons/redeye-512.png" "$DEB_ROOT/share/redeye/icons/mug-hero.png"
+cp "$ROOT_DIR/assets/icons/redeye-512.png" "$DEB_ROOT/usr/share/redeye/icons/mug-hero.png"
 cp "$ROOT_DIR/assets/icons/redeye-512.png" "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/redeye.png"
 
 cat > "$DEB_ROOT/DEBIAN/control" <<EOF

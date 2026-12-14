@@ -32,7 +32,7 @@ typedef struct {
     GtkWidget *menu_autostart_item;
 
     char systemctl_path[256];
-    char icon_dir[512];
+    char icon_dir[768];
     char exe_path[512];
 
     bool setup_complete;
@@ -95,9 +95,9 @@ static bool run_cmd_status(char *const argv[], char *stdout_buf, size_t stdout_s
             close(pipefd[0]);
             close(pipefd[1]);
         } else {
-            freopen("/dev/null", "w", stdout);
+            if (!freopen("/dev/null", "w", stdout)) { /* ignore */ }
         }
-        freopen("/dev/null", "w", stderr);
+        if (!freopen("/dev/null", "w", stderr)) { /* ignore */ }
         execv(argv[0], argv);
         _exit(127);
     }
@@ -155,8 +155,8 @@ static void start_lid_inhibitor(void) {
 
     pid_t pid = fork();
     if (pid == 0) {
-        freopen("/dev/null", "w", stdout);
-        freopen("/dev/null", "w", stderr);
+        if (!freopen("/dev/null", "w", stdout)) { /* ignore */ }
+        if (!freopen("/dev/null", "w", stderr)) { /* ignore */ }
         execl(inhibit_bin, inhibit_bin,
               "--what=handle-lid-switch:sleep:idle",
               "--who=RedEye",
