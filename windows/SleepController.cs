@@ -13,6 +13,7 @@ public sealed class SavedPowerState
     public bool HasLidSetting { get; set; } = true;
     public uint AcLidAction { get; set; } = 1;
     public uint DcLidAction { get; set; } = 1;
+    public bool HasStandbySetting { get; set; } = true;
     public uint AcStandbySeconds { get; set; } = 900;
     public uint DcStandbySeconds { get; set; } = 300;
     public bool HasHibernateSetting { get; set; } = true;
@@ -115,9 +116,17 @@ public sealed class SleepController
                 backup.Active = true;
                 SaveState(backup);
 
-                // Required: disable idle sleep on AC & DC
-                RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} 0");
-                RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} 0");
+                // Disable idle sleep on AC & DC (fallback to /change on systems without S3 STANDBYIDLE)
+                if (backup.HasStandbySetting)
+                {
+                    RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} 0");
+                    RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} 0");
+                }
+                else
+                {
+                    TryRunPowerCfg("/change standby-timeout-ac 0");
+                    TryRunPowerCfg("/change standby-timeout-dc 0");
+                }
 
                 // Best-effort: desktops may lack lid-close setting, and hibernation may be disabled via `powercfg /h off`
                 if (backup.HasLidSetting)
@@ -142,8 +151,16 @@ public sealed class SleepController
                 uint acStandby = backup.AcStandbySeconds == 0 && backup.DcStandbySeconds == 0 ? 900u : backup.AcStandbySeconds;
                 uint dcStandby = backup.AcStandbySeconds == 0 && backup.DcStandbySeconds == 0 ? 300u : backup.DcStandbySeconds;
 
-                RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} {acStandby}");
-                RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} {dcStandby}");
+                if (backup.HasStandbySetting)
+                {
+                    RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} {acStandby}");
+                    RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} {dcStandby}");
+                }
+                else
+                {
+                    TryRunPowerCfg($"/change standby-timeout-ac {acStandby / 60}");
+                    TryRunPowerCfg($"/change standby-timeout-dc {dcStandby / 60}");
+                }
 
                 if (backup.HasLidSetting)
                 {
@@ -197,6 +214,7 @@ public sealed class SleepController
             HasLidSetting = lid.HasValue,
             AcLidAction = lid?.ac ?? 1,
             DcLidAction = lid?.dc ?? 1,
+            HasStandbySetting = standby.HasValue,
             AcStandbySeconds = standby?.ac ?? 900,
             DcStandbySeconds = standby?.dc ?? 300,
             HasHibernateSetting = hibernate.HasValue,

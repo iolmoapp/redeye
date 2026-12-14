@@ -116,6 +116,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           NOTES=$(cat <<'EOF'
           ## RedEye — One-Click System Sleep Lock
@@ -123,9 +124,9 @@ jobs:
           Keep your Mac, Windows PC, or Linux laptop awake — even with the lid closed — from a single click in your top bar or minimal toggle dashboard.
 
           ### What's New in v1.0.1
-          - **Windows:** Fixed `SetThreadExecutionState` to run consistently on the persistent UI thread, made `LIDACTION`/`HIBERNATEIDLE` best-effort for desktop PCs and hibernation-disabled systems, and mutated the system-tray `ContextMenuStrip` in place (no handle leak or menu dismissal on poll).
-          - **Linux:** Built on Ubuntu 22.04 (`glibc 2.35`) for broader distro compatibility (Ubuntu 22.04+, Debian 12+, Fedora, Arch), switched Polkit `pkexec` setup to non-blocking async `GSubprocess`, and reaped `systemd-inhibit` cleanly via `g_child_watch_add`.
-          - **macOS:** Added `trap` temp-file cleanup in the 1-click setup script and added `--check` self-test verified on Apple Silicon (`arm64`) and Intel (`x86_64`).
+          - **Windows:** Fixed `SetThreadExecutionState` to run consistently on the persistent UI thread, made `LIDACTION`/`HIBERNATEIDLE`/non-S3 `STANDBYIDLE` graceful on desktops & VMs, and mutated the system-tray `ContextMenuStrip` in place (no handle leak or menu dismissal on poll).
+          - **Linux:** Built on Ubuntu 22.04 (`glibc 2.34` floor) for broader distro compatibility (Ubuntu 22.04+, Debian 12+, Fedora, Arch), switched Polkit `pkexec` setup to non-blocking async `GSubprocess`, and reaped `systemd-inhibit` cleanly via `g_child_watch_add`.
+          - **macOS:** Added `trap` temp-file cleanup in the 1-click setup script and verified `--check` self-test on both Apple Silicon (`arm64`) and Intel (`x86_64`).
 
           ### Downloads
           - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)
@@ -140,8 +141,8 @@ jobs:
           - **Linux:** On vanilla GNOME (Fedora/Debian/Arch), install the *AppIndicator and KStatusNotifierItem Support* extension to show the top-bar icon; middle-click the tray icon for 1-click toggle or left-click for the menu.
           EOF
           )
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-artifacts/* --clobber
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$REPO" release-artifacts/* --clobber
           else
-            gh release create "$TAG" release-artifacts/* --title "RedEye $TAG" --notes "$NOTES"
+            gh release create "$TAG" -R "$REPO" release-artifacts/* --title "RedEye $TAG" --notes "$NOTES"
           fi
