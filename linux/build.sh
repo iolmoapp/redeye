@@ -22,6 +22,9 @@ gcc -O2 -Wall -Wextra \
   -o "$BUILD_DIR/redeye" \
   $(pkg-config --cflags --libs gtk+-3.0 ayatana-appindicator3-0.1)
 
+echo "Checking linked GLIBC symbol floor..."
+objdump -T "$BUILD_DIR/redeye" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5 || true
+
 echo "Building portable tarball..."
 TAR_ROOT="$BUILD_DIR/redeye-linux-$PKG_ARCH"
 mkdir -p "$TAR_ROOT/bin" "$TAR_ROOT/share/redeye/icons"
@@ -52,7 +55,7 @@ cp "$ROOT_DIR/assets/icons/redeye-512.png" "$DEB_ROOT/usr/share/icons/hicolor/51
 
 cat > "$DEB_ROOT/DEBIAN/control" <<EOF
 Package: redeye
-Version: 1.0.0
+Version: 1.0.1
 Section: utils
 Priority: optional
 Architecture: $DEB_ARCH

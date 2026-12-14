@@ -48,16 +48,19 @@ Grab the ready-to-run package for your platform from [**GitHub Releases**](https
 - Click **Enable Sleep Control** once to authorize `/etc/sudoers.d/redeye-disablesleep`.
 
 ### Windows
-- Run `RedEye-Windows-x64.exe` (or `arm64.exe`). No installation or admin prompt is required on standard Windows 10/11 setups.
+- Run `RedEye-Windows-x64.exe` (or `arm64.exe`). Because the executable is unsigned, Windows Defender SmartScreen may prompt on first run (**More info → Run anyway**).
+- Works with zero setup on standard Windows 10/11 machines (including desktops without a lid or machines with hibernation turned off).
 - Your original AC/DC lid-close and sleep timeouts are backed up to `%LocalAppData%\RedEye\state.json` and restored whenever you toggle RedEye off.
 
 ### Linux (systemd)
+- Built against Ubuntu 22.04 (`glibc 2.35`) for broad compatibility (Ubuntu 22.04/24.04, Debian 12+, Linux Mint, Pop!_OS, Fedora, Arch).
 - **Ubuntu / Debian:**
   ```bash
   sudo apt install ./RedEye-Linux-x86_64.deb
   ```
 - **Other distros:** Extract `RedEye-Linux-x86_64.tar.gz` and run `./install.sh` (requires `gtk3` and `libayatana-appindicator3`).
 - Click **Enable Sleep Control** once (uses Polkit `pkexec` to install `/etc/sudoers.d/redeye-disablesleep`).
+- **Top-bar note:** Ubuntu includes AppIndicator support out of the box; vanilla GNOME desktops (Fedora/Debian/Arch) need the *AppIndicator and KStatusNotifierItem Support* extension. Left-clicking opens the tray menu; middle-clicking toggles sleep directly.
 
 ---
 

@@ -78,26 +78,41 @@ final class SleepController {
         }
     }
 
+    static func buildSetupShellCommand(for user: String) throws -> String {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        guard !user.isEmpty, user.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            throw SleepError.invalidUsername
+        }
+        let ruleLine = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
+        return """
+        TMP=$(mktemp /tmp/redeye-sudoers.XXXXXX) && \
+        trap 'rm -f "$TMP"' EXIT && \
+        printf '# RedEye scoped sleep control rule\\n%s\\n' '\(ruleLine)' > "$TMP" && \
+        chmod 0440 "$TMP" && \
+        /usr/sbin/visudo -cf "$TMP" && \
+        /usr/bin/install -o root -g wheel -m 0440 "$TMP" '\(Self.sudoersPath)' && \
+        /usr/sbin/visudo -c
+        """
+    }
+
+    static func runSelfCheckJSON() -> String {
+        let setupOK = checkSetupSync()
+        let disabled = querySleepDisabledSync() ?? false
+        let iconOK = Bundle.main.url(forResource: "mug-hero", withExtension: "png") != nil
+        return "{\"platform\":\"macos\",\"setupComplete\":\(setupOK),\"sleepDisabled\":\(disabled),\"heroIconOk\":\(iconOK)}"
+    }
+
     /// Prompts via native macOS administrator dialog once to install a tightly scoped sudoers rule.
     func installSudoersRule(completion: @escaping (Result<Void, Error>) -> Void) {
         queue.async {
-            let user = NSUserName()
-            let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
-            guard !user.isEmpty, user.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
-                completion(.failure(SleepError.invalidUsername))
+            let shellCmd: String
+            do {
+                shellCmd = try Self.buildSetupShellCommand(for: NSUserName())
+            } catch {
+                completion(.failure(error))
                 return
             }
 
-            let ruleLine = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
-            let shellCmd = """
-            TMP=$(mktemp /tmp/redeye-sudoers.XXXXXX) && \
-            printf '# RedEye scoped sleep control rule\\n%s\\n' '\(ruleLine)' > "$TMP" && \
-            chmod 0440 "$TMP" && \
-            /usr/sbin/visudo -cf "$TMP" && \
-            /usr/bin/install -o root -g wheel -m 0440 "$TMP" '\(Self.sudoersPath)' && \
-            rm -f "$TMP" && \
-            /usr/sbin/visudo -c
-            """
             let escaped = shellCmd
                 .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")

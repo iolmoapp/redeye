@@ -39,7 +39,8 @@ typedef struct {
     bool is_awake;
     bool is_busy;
     bool updating_switch;
-    pid_t inhibit_pid;
+    GPid inhibit_pid;
+    guint inhibit_watch_id;
 } RedEyeApp;
 
 static RedEyeApp G = {0};
@@ -58,7 +59,6 @@ static void detect_paths(void) {
         snprintf(G.exe_path, sizeof(G.exe_path), "/usr/bin/redeye");
     }
 
-    // Locate bundled icons (installed .deb, portable tarball, or repo checkout)
     char dir_copy[512];
     snprintf(dir_copy, sizeof(dir_copy), "%s", G.exe_path);
     char *slash = strrchr(dir_copy, '/');
@@ -136,37 +136,77 @@ static bool read_sleep_disabled(void) {
     return strncmp(out, "masked", 6) == 0;
 }
 
-static void stop_lid_inhibitor(void) {
-    if (G.inhibit_pid > 0) {
-        kill(G.inhibit_pid, SIGTERM);
-        waitpid(G.inhibit_pid, NULL, WNOHANG);
+static void on_inhibit_exited(GPid pid, gint status, gpointer user_data) {
+    (void)status;
+    (void)user_data;
+    g_spawn_close_pid(pid);
+    if (G.inhibit_pid == pid) {
+        G.inhibit_pid = 0;
+        G.inhibit_watch_id = 0;
+    }
+}
+
+static void stop_lid_inhibitor(bool synchronous_reap) {
+    if (G.inhibit_pid <= 0) return;
+
+    GPid pid = G.inhibit_pid;
+    kill(pid, SIGTERM);
+
+    if (synchronous_reap) {
+        if (G.inhibit_watch_id > 0) {
+            g_source_remove(G.inhibit_watch_id);
+            G.inhibit_watch_id = 0;
+        }
+        waitpid(pid, NULL, 0);
+        g_spawn_close_pid(pid);
         G.inhibit_pid = 0;
     }
+    // Otherwise g_child_watch_add reaps the child cleanly when SIGTERM completes
 }
 
 static void start_lid_inhibitor(void) {
     if (G.inhibit_pid > 0) {
         if (kill(G.inhibit_pid, 0) == 0) return;
-        G.inhibit_pid = 0;
+        stop_lid_inhibitor(true);
     }
-    const char *inhibit_bin = access("/usr/bin/systemd-inhibit", X_OK) == 0
-        ? "/usr/bin/systemd-inhibit" : "/bin/systemd-inhibit";
-    if (access(inhibit_bin, X_OK) != 0) return;
 
-    pid_t pid = fork();
-    if (pid == 0) {
-        if (!freopen("/dev/null", "w", stdout)) { /* ignore */ }
-        if (!freopen("/dev/null", "w", stderr)) { /* ignore */ }
-        execl(inhibit_bin, inhibit_bin,
-              "--what=handle-lid-switch:sleep:idle",
-              "--who=RedEye",
-              "--why=Sleep disabled by RedEye",
-              "--mode=block",
-              "/bin/sleep", "infinity",
-              (char *)NULL);
-        _exit(127);
-    } else if (pid > 0) {
+    const char *inhibit_bin = access("/usr/bin/systemd-inhibit", X_OK) == 0
+        ? "/usr/bin/systemd-inhibit"
+        : (access("/bin/systemd-inhibit", X_OK) == 0 ? "/bin/systemd-inhibit" : NULL);
+    const char *sleep_bin = access("/usr/bin/sleep", X_OK) == 0
+        ? "/usr/bin/sleep"
+        : (access("/bin/sleep", X_OK) == 0 ? "/bin/sleep" : NULL);
+
+    if (!inhibit_bin || !sleep_bin) return;
+
+    gchar *argv[] = {
+        (gchar *)inhibit_bin,
+        "--what=handle-lid-switch:sleep:idle",
+        "--who=RedEye",
+        "--why=Sleep disabled by RedEye",
+        "--mode=block",
+        (gchar *)sleep_bin,
+        "infinity",
+        NULL
+    };
+
+    GPid pid = 0;
+    GError *err = NULL;
+    gboolean spawned = g_spawn_async(
+        NULL,
+        argv,
+        NULL,
+        G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+        NULL,
+        NULL,
+        &pid,
+        &err
+    );
+    if (err) g_error_free(err);
+
+    if (spawned && pid > 0) {
         G.inhibit_pid = pid;
+        G.inhibit_watch_id = g_child_watch_add(pid, on_inhibit_exited, NULL);
     }
 }
 
@@ -182,37 +222,10 @@ static bool set_sleep_disabled(bool disable) {
         if (disable) {
             start_lid_inhibitor();
         } else {
-            stop_lid_inhibitor();
+            stop_lid_inhibitor(false);
         }
     }
     return ok;
-}
-
-static bool run_pkexec_setup(void) {
-    struct passwd *pw = getpwuid(getuid());
-    if (!pw || !pw->pw_name) return false;
-    const char *user = pw->pw_name;
-    for (const char *p = user; *p; p++) {
-        char c = *p;
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
-            return false;
-        }
-    }
-
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-        "TMP=$(mktemp /tmp/redeye-sudoers.XXXXXX) && "
-        "printf '# RedEye scoped sleep control rule\\n%s ALL=(root) NOPASSWD: %s mask sleep.target suspend.target hibernate.target hybrid-sleep.target, %s unmask sleep.target suspend.target hibernate.target hybrid-sleep.target\\n' > \"$TMP\" && "
-        "chmod 0440 \"$TMP\" && "
-        "visudo -cf \"$TMP\" && "
-        "install -o root -g root -m 0440 \"$TMP\" '%s' && "
-        "rm -f \"$TMP\"",
-        user, G.systemctl_path, G.systemctl_path, SUDOERS_PATH);
-
-    char *argv[] = { "/usr/bin/pkexec", "/bin/sh", "-c", cmd, NULL };
-    if (!run_cmd_status(argv, NULL, 0)) return false;
-    return check_setup_complete();
 }
 
 static void get_autostart_path(char *buf, size_t sz) {
@@ -364,17 +377,80 @@ static gboolean on_switch_state_set(GtkSwitch *sw, gboolean state, gpointer user
     return TRUE;
 }
 
-static void on_setup_clicked(GtkButton *btn, gpointer user_data) {
-    (void)btn; (void)user_data;
-    gtk_widget_hide(G.setup_error_label);
-    if (run_pkexec_setup()) {
+static void on_pkexec_finished(GObject *source, GAsyncResult *res, gpointer user_data) {
+    (void)user_data;
+    GSubprocess *proc = G_SUBPROCESS(source);
+    GError *err = NULL;
+    gboolean ok = g_subprocess_wait_check_finish(proc, res, &err);
+    if (err) g_error_free(err);
+    g_object_unref(proc);
+
+    G.is_busy = false;
+    gtk_widget_set_sensitive(G.setup_button, TRUE);
+    gtk_button_set_label(GTK_BUTTON(G.setup_button), "Enable Sleep Control");
+
+    if (ok && check_setup_complete()) {
         G.setup_complete = true;
         G.is_awake = read_sleep_disabled();
+        gtk_label_set_text(GTK_LABEL(G.setup_error_label), "");
+        gtk_widget_hide(G.setup_error_label);
         update_ui(NULL);
     } else {
         gtk_label_set_text(GTK_LABEL(G.setup_error_label), "Permission cancelled or failed.");
         gtk_widget_show(G.setup_error_label);
     }
+}
+
+static void on_setup_clicked(GtkButton *btn, gpointer user_data) {
+    (void)btn; (void)user_data;
+    if (G.is_busy) return;
+
+    struct passwd *pw = getpwuid(getuid());
+    if (!pw || !pw->pw_name) {
+        gtk_label_set_text(GTK_LABEL(G.setup_error_label), "Could not resolve username.");
+        gtk_widget_show(G.setup_error_label);
+        return;
+    }
+    const char *user = pw->pw_name;
+    for (const char *p = user; *p; p++) {
+        char c = *p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
+            gtk_label_set_text(GTK_LABEL(G.setup_error_label), "Unsupported characters in username.");
+            gtk_widget_show(G.setup_error_label);
+            return;
+        }
+    }
+
+    char cmd[1200];
+    snprintf(cmd, sizeof(cmd),
+        "TMP=$(mktemp /tmp/redeye-sudoers.XXXXXX) && "
+        "trap 'rm -f \"$TMP\"' EXIT && "
+        "printf '# RedEye scoped sleep control rule\\n%s ALL=(root) NOPASSWD: %s mask sleep.target suspend.target hibernate.target hybrid-sleep.target, %s unmask sleep.target suspend.target hibernate.target hybrid-sleep.target\\n' > \"$TMP\" && "
+        "chmod 0440 \"$TMP\" && "
+        "visudo -cf \"$TMP\" && "
+        "install -o root -g root -m 0440 \"$TMP\" '%s'",
+        user, G.systemctl_path, G.systemctl_path, SUDOERS_PATH);
+
+    GError *err = NULL;
+    GSubprocess *proc = g_subprocess_new(
+        G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+        &err,
+        "/usr/bin/pkexec", "/bin/sh", "-c", cmd,
+        NULL
+    );
+    if (!proc) {
+        gtk_label_set_text(GTK_LABEL(G.setup_error_label), err ? err->message : "pkexec failed to launch.");
+        if (err) g_error_free(err);
+        gtk_widget_show(G.setup_error_label);
+        return;
+    }
+
+    G.is_busy = true;
+    gtk_widget_hide(G.setup_error_label);
+    gtk_widget_set_sensitive(G.setup_button, FALSE);
+    gtk_button_set_label(GTK_BUTTON(G.setup_button), "Authorizing…");
+    g_subprocess_wait_check_async(proc, NULL, on_pkexec_finished, NULL);
 }
 
 static void on_menu_open(GtkMenuItem *item, gpointer user_data) {
@@ -394,7 +470,7 @@ static void on_menu_autostart(GtkCheckMenuItem *item, gpointer user_data) {
 
 static void on_menu_quit(GtkMenuItem *item, gpointer user_data) {
     (void)item; (void)user_data;
-    stop_lid_inhibitor();
+    stop_lid_inhibitor(true);
     g_application_quit(G_APPLICATION(G.app));
 }
 
@@ -404,7 +480,7 @@ static gboolean on_poll_timer(gpointer user_data) {
     if (awake != G.is_awake) {
         G.is_awake = awake;
         if (awake) start_lid_inhibitor();
-        else stop_lid_inhibitor();
+        else stop_lid_inhibitor(false);
         update_ui(NULL);
     }
     return G_SOURCE_CONTINUE;
@@ -445,7 +521,7 @@ static void build_ui(void) {
     gtk_window_set_position(GTK_WINDOW(G.window), GTK_WIN_POS_CENTER);
     g_signal_connect(G.window, "delete-event", G_CALLBACK(gtk_widget_hide_on_delete), NULL);
 
-    char hero_path[640];
+    char hero_path[900];
     snprintf(hero_path, sizeof(hero_path), "%s/mug-hero.png", G.icon_dir);
     GdkPixbuf *raw = gdk_pixbuf_new_from_file_at_scale(hero_path, 120, 120, TRUE, NULL);
     if (raw) {
@@ -461,7 +537,6 @@ static void build_ui(void) {
     gtk_widget_set_valign(root, GTK_ALIGN_CENTER);
     gtk_container_add(GTK_CONTAINER(G.window), root);
 
-    // Mug hero graphic
     G.mug_frame = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_halign(G.mug_frame, GTK_ALIGN_CENTER);
     gtk_style_context_add_class(gtk_widget_get_style_context(G.mug_frame), "mug-frame");
@@ -478,7 +553,6 @@ static void build_ui(void) {
     gtk_stack_set_transition_type(GTK_STACK(G.stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
     gtk_box_pack_start(GTK_BOX(root), G.stack, FALSE, FALSE, 0);
 
-    // Page 1: Dashboard (pure toggle switch)
     GtkWidget *dash = gtk_box_new(GTK_ORIENTATION_VERTICAL, 16);
     gtk_widget_set_halign(dash, GTK_ALIGN_CENTER);
 
@@ -498,7 +572,6 @@ static void build_ui(void) {
     gtk_box_pack_start(GTK_BOX(dash), G.error_label, FALSE, FALSE, 0);
     gtk_stack_add_named(GTK_STACK(G.stack), dash, "dashboard");
 
-    // Page 2: One-time Setup (shown only if sudoers rule not configured)
     GtkWidget *setup = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_widget_set_halign(setup, GTK_ALIGN_CENTER);
 
@@ -519,7 +592,6 @@ static void build_ui(void) {
     gtk_box_pack_start(GTK_BOX(setup), G.setup_error_label, FALSE, FALSE, 0);
     gtk_stack_add_named(GTK_STACK(G.stack), setup, "setup");
 
-    // Top bar / System tray indicator
     G.indicator = app_indicator_new_with_path(
         APP_ID,
         "tray-normal",
@@ -560,6 +632,25 @@ static void build_ui(void) {
     app_indicator_set_menu(G.indicator, GTK_MENU(menu));
 }
 
+static int run_self_check(void) {
+    detect_paths();
+    bool setup = check_setup_complete();
+    bool awake = read_sleep_disabled();
+
+    char hero[900], awake_ico[900], normal_ico[900];
+    snprintf(hero, sizeof(hero), "%s/mug-hero.png", G.icon_dir);
+    snprintf(awake_ico, sizeof(awake_ico), "%s/tray-awake.png", G.icon_dir);
+    snprintf(normal_ico, sizeof(normal_ico), "%s/tray-normal.png", G.icon_dir);
+
+    bool icons_ok = access(hero, R_OK) == 0 && access(awake_ico, R_OK) == 0 && access(normal_ico, R_OK) == 0;
+    printf("{\"platform\":\"linux\",\"systemctl\":\"%s\",\"iconDir\":\"%s\",\"iconsOk\":%s,\"setupComplete\":%s,\"sleepDisabled\":%s}\n",
+           G.systemctl_path, G.icon_dir,
+           icons_ok ? "true" : "false",
+           setup ? "true" : "false",
+           awake ? "true" : "false");
+    return icons_ok ? 0 : 2;
+}
+
 static int on_command_line(GApplication *application, GApplicationCommandLine *cmdline, gpointer user_data) {
     (void)user_data;
     int argc = 0;
@@ -571,7 +662,7 @@ static int on_command_line(GApplication *application, GApplicationCommandLine *c
     g_strfreev(argv);
 
     if (!G.window) {
-        g_application_hold(application); // Stay alive in top bar when dashboard is closed
+        g_application_hold(application);
         detect_paths();
         build_ui();
         G.setup_complete = check_setup_complete();
@@ -588,10 +679,16 @@ static int on_command_line(GApplication *application, GApplicationCommandLine *c
 }
 
 int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--check") == 0) {
+            return run_self_check();
+        }
+    }
+
     G.app = gtk_application_new(APP_ID, G_APPLICATION_HANDLES_COMMAND_LINE);
     g_signal_connect(G.app, "command-line", G_CALLBACK(on_command_line), NULL);
     int status = g_application_run(G_APPLICATION(G.app), argc, argv);
-    stop_lid_inhibitor();
+    stop_lid_inhibitor(true);
     g_object_unref(G.app);
     return status;
 }

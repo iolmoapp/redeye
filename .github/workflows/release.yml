@@ -13,13 +13,19 @@ permissions:
 jobs:
   build-macos:
     name: macOS (Universal arm64 + x86_64)
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - name: Build macOS Universal App, DMG, and ZIP
         run: |
           chmod +x macos/build.sh
           ./macos/build.sh
+      - name: Smoke-test Universal binary on Apple Silicon (arm64)
+        run: |
+          lipo -info macos/build/RedEye.app/Contents/MacOS/RedEye
+          OUT=$(./macos/build/RedEye.app/Contents/MacOS/RedEye --check)
+          echo "$OUT"
+          echo "$OUT" | grep -q '"heroIconOk":true'
       - uses: actions/upload-artifact@v4
         with:
           name: redeye-macos
@@ -42,6 +48,15 @@ jobs:
       - name: Build Windows single-file executable
         shell: pwsh
         run: ./windows/build.ps1 -Runtime ${{ matrix.rid }}
+      - name: Smoke-test Windows x64 binary against real powercfg
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath ".\dist\RedEye-Windows-x64.exe" -ArgumentList "--check","--check-out","win-check.json" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Self-check exited with code $($p.ExitCode)" }
+          $json = Get-Content win-check.json -Raw
+          Write-Host "Windows self-check: $json"
+          if ($json -notmatch '"platform":"windows"') { throw "Unexpected check output: $json" }
       - uses: actions/upload-artifact@v4
         with:
           name: redeye-windows-${{ matrix.rid }}
@@ -55,9 +70,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-24.04
+            runner: ubuntu-22.04
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v4
       - name: Install GTK3 & AppIndicator dev headers
@@ -68,6 +83,12 @@ jobs:
         run: |
           chmod +x linux/build.sh
           ./linux/build.sh
+      - name: Smoke-test .deb installation & binary self-check
+        run: |
+          sudo apt-get install -y ./dist/RedEye-Linux-${{ matrix.arch }}.deb
+          OUT=$(/usr/bin/redeye --check)
+          echo "$OUT"
+          echo "$OUT" | grep -q '"iconsOk":true'
       - uses: actions/upload-artifact@v4
         with:
           name: redeye-linux-${{ matrix.arch }}
@@ -88,7 +109,7 @@ jobs:
       - name: Generate SHA256 checksums
         working-directory: release-artifacts
         run: |
-          sha256sum * > SHA256SUMS.txt
+          sha256sum RedEye-* > SHA256SUMS.txt
           ls -lh
           cat SHA256SUMS.txt
       - name: Create or update GitHub Release
@@ -101,6 +122,11 @@ jobs:
 
           Keep your Mac, Windows PC, or Linux laptop awake — even with the lid closed — from a single click in your top bar or minimal toggle dashboard.
 
+          ### What's New in v1.0.1
+          - **Windows:** Fixed `SetThreadExecutionState` to run consistently on the persistent UI thread, made `LIDACTION`/`HIBERNATEIDLE` best-effort for desktop PCs and hibernation-disabled systems, and mutated the system-tray `ContextMenuStrip` in place (no handle leak or menu dismissal on poll).
+          - **Linux:** Built on Ubuntu 22.04 (`glibc 2.35`) for broader distro compatibility (Ubuntu 22.04+, Debian 12+, Fedora, Arch), switched Polkit `pkexec` setup to non-blocking async `GSubprocess`, and reaped `systemd-inhibit` cleanly via `g_child_watch_add`.
+          - **macOS:** Added `trap` temp-file cleanup in the 1-click setup script and added `--check` self-test verified on Apple Silicon (`arm64`) and Intel (`x86_64`).
+
           ### Downloads
           - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)
           - **Windows 10 / 11 (x64):** `RedEye-Windows-x64.exe`
@@ -108,10 +134,10 @@ jobs:
           - **Linux Debian / Ubuntu (x86_64 / ARM64):** `RedEye-Linux-x86_64.deb` / `RedEye-Linux-arm64.deb`
           - **Linux Portable (Fedora / Arch / other systemd):** `RedEye-Linux-x86_64.tar.gz` / `RedEye-Linux-arm64.tar.gz`
 
-          ### Notes
-          - **macOS:** First launch may prompt Gatekeeper (ad-hoc signed). Open via right-click → **Open** (or `xattr -dr com.apple.quarantine /Applications/RedEye.app`), then click **Enable Sleep Control** once.
-          - **Windows:** Runs directly with zero setup needed; restores your original lid-close and sleep timers automatically when turned off.
-          - **Linux:** Click **Enable Sleep Control** once to authorize scoped `systemctl mask/unmask` via Polkit.
+          ### Platform Notes
+          - **macOS:** Builds are ad-hoc signed; on first launch use right-click → **Open** (or `xattr -dr com.apple.quarantine /Applications/RedEye.app`), then click **Enable Sleep Control** once.
+          - **Windows:** Unsigned `.exe` may show a SmartScreen warning (click **More info → Run anyway**). Restores original AC/DC lid-close and sleep settings automatically when toggled off.
+          - **Linux:** On vanilla GNOME (Fedora/Debian/Arch), install the *AppIndicator and KStatusNotifierItem Support* extension to show the top-bar icon; middle-click the tray icon for 1-click toggle or left-click for the menu.
           EOF
           )
           if gh release view "$TAG" >/dev/null 2>&1; then

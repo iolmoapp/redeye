@@ -10,10 +10,12 @@ namespace RedEye;
 public sealed class SavedPowerState
 {
     public bool Active { get; set; }
+    public bool HasLidSetting { get; set; } = true;
     public uint AcLidAction { get; set; } = 1;
     public uint DcLidAction { get; set; } = 1;
     public uint AcStandbySeconds { get; set; } = 900;
     public uint DcStandbySeconds { get; set; } = 300;
+    public bool HasHibernateSetting { get; set; } = true;
     public uint AcHibernateSeconds { get; set; } = 0;
     public uint DcHibernateSeconds { get; set; } = 0;
 }
@@ -49,6 +51,12 @@ public sealed class SleepController
         _statePath = Path.Combine(dir, "state.json");
     }
 
+    /// Must be called on a single persistent thread (the WPF UI thread) because Win32 execution state is per-thread.
+    public void ApplyThreadExecutionState(bool keepAwake)
+    {
+        SetThreadExecutionState(keepAwake ? (EsContinuous | EsSystemRequired) : EsContinuous);
+    }
+
     public bool IsLaunchAtLoginEnabled()
     {
         using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
@@ -76,18 +84,16 @@ public sealed class SleepController
     public bool ReadSleepDisabled()
     {
         var saved = LoadState();
-        var lid = QueryAcDc(SubButtons, LidAction);
         var standby = QueryAcDc(SubSleep, StandbyIdle);
+        var lid = QueryAcDc(SubButtons, LidAction);
 
-        if (lid.HasValue && standby.HasValue)
+        if (standby.HasValue)
         {
-            bool allZero = lid.Value.ac == 0 && lid.Value.dc == 0 &&
-                           standby.Value.ac == 0 && standby.Value.dc == 0;
-            if (allZero)
-            {
-                SetThreadExecutionState(EsContinuous | EsSystemRequired);
-                return true;
-            }
+            bool standbyZero = standby.Value.ac == 0 && standby.Value.dc == 0;
+            bool lidZeroOrAbsent = !lid.HasValue || (lid.Value.ac == 0 && lid.Value.dc == 0);
+            bool allZero = standbyZero && lidZeroOrAbsent;
+
+            if (allZero) return true;
             if (saved?.Active == true)
             {
                 saved.Active = false;
@@ -109,37 +115,51 @@ public sealed class SleepController
                 backup.Active = true;
                 SaveState(backup);
 
-                RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubButtons} {LidAction} 0");
-                RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubButtons} {LidAction} 0");
+                // Required: disable idle sleep on AC & DC
                 RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} 0");
                 RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} 0");
-                RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} 0");
-                RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} 0");
-                RunPowerCfgOrThrow("/setactive SCHEME_CURRENT");
 
-                SetThreadExecutionState(EsContinuous | EsSystemRequired);
+                // Best-effort: desktops may lack lid-close setting, and hibernation may be disabled via `powercfg /h off`
+                if (backup.HasLidSetting)
+                {
+                    TryRunPowerCfg($"/setacvalueindex SCHEME_CURRENT {SubButtons} {LidAction} 0");
+                    TryRunPowerCfg($"/setdcvalueindex SCHEME_CURRENT {SubButtons} {LidAction} 0");
+                }
+                if (backup.HasHibernateSetting)
+                {
+                    TryRunPowerCfg($"/setacvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} 0");
+                    TryRunPowerCfg($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} 0");
+                }
+
+                RunPowerCfgOrThrow("/setactive SCHEME_CURRENT");
                 return (true, true, null);
             }
             else
             {
                 var backup = LoadState() ?? new SavedPowerState();
-                // Ensure restoring sleep actually re-enables sleep if backup captured zeros
                 uint acLid = backup.AcLidAction == 0 && backup.DcLidAction == 0 ? 1u : backup.AcLidAction;
                 uint dcLid = backup.AcLidAction == 0 && backup.DcLidAction == 0 ? 1u : backup.DcLidAction;
                 uint acStandby = backup.AcStandbySeconds == 0 && backup.DcStandbySeconds == 0 ? 900u : backup.AcStandbySeconds;
                 uint dcStandby = backup.AcStandbySeconds == 0 && backup.DcStandbySeconds == 0 ? 300u : backup.DcStandbySeconds;
 
-                RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubButtons} {LidAction} {acLid}");
-                RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubButtons} {LidAction} {dcLid}");
                 RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} {acStandby}");
                 RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} {dcStandby}");
-                RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} {backup.AcHibernateSeconds}");
-                RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} {backup.DcHibernateSeconds}");
+
+                if (backup.HasLidSetting)
+                {
+                    TryRunPowerCfg($"/setacvalueindex SCHEME_CURRENT {SubButtons} {LidAction} {acLid}");
+                    TryRunPowerCfg($"/setdcvalueindex SCHEME_CURRENT {SubButtons} {LidAction} {dcLid}");
+                }
+                if (backup.HasHibernateSetting)
+                {
+                    TryRunPowerCfg($"/setacvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} {backup.AcHibernateSeconds}");
+                    TryRunPowerCfg($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} {backup.DcHibernateSeconds}");
+                }
+
                 RunPowerCfgOrThrow("/setactive SCHEME_CURRENT");
 
                 backup.Active = false;
                 SaveState(backup);
-                SetThreadExecutionState(EsContinuous);
                 return (true, false, null);
             }
         }
@@ -147,6 +167,22 @@ public sealed class SleepController
         {
             return (false, ReadSleepDisabled(), ex.Message);
         }
+    }
+
+    public string RunSelfCheck()
+    {
+        var standby = QueryAcDc(SubSleep, StandbyIdle);
+        var lid = QueryAcDc(SubButtons, LidAction);
+        var hibernate = QueryAcDc(SubSleep, HibernateIdle);
+        bool disabled = ReadSleepDisabled();
+        return JsonSerializer.Serialize(new
+        {
+            platform = "windows",
+            sleepDisabled = disabled,
+            hasStandby = standby.HasValue,
+            hasLid = lid.HasValue,
+            hasHibernate = hibernate.HasValue
+        });
     }
 
     private SavedPowerState CaptureCurrentBackup()
@@ -158,10 +194,12 @@ public sealed class SleepController
         return new SavedPowerState
         {
             Active = false,
+            HasLidSetting = lid.HasValue,
             AcLidAction = lid?.ac ?? 1,
             DcLidAction = lid?.dc ?? 1,
             AcStandbySeconds = standby?.ac ?? 900,
             DcStandbySeconds = standby?.dc ?? 300,
+            HasHibernateSetting = hibernate.HasValue,
             AcHibernateSeconds = hibernate?.ac ?? 0,
             DcHibernateSeconds = hibernate?.dc ?? 0
         };
@@ -184,6 +222,12 @@ public sealed class SleepController
             return (ac, dc);
         }
         return null;
+    }
+
+    private static bool TryRunPowerCfg(string arguments)
+    {
+        var (exit, _, _) = RunPowerCfg(arguments);
+        return exit == 0;
     }
 
     private static void RunPowerCfgOrThrow(string arguments)

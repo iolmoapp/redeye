@@ -276,6 +276,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 }
 
+if CommandLine.arguments.contains("--check") {
+    print(SleepController.runSelfCheckJSON())
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--print-setup-script") {
+    do {
+        let cmd = try SleepController.buildSetupShellCommand(for: NSUserName())
+        print(cmd)
+        exit(0)
+    } catch {
+        fputs("\(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let delegate = AppDelegate()
