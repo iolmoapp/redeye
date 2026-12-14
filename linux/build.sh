@@ -55,7 +55,7 @@ cp "$ROOT_DIR/assets/icons/redeye-512.png" "$DEB_ROOT/usr/share/icons/hicolor/51
 
 cat > "$DEB_ROOT/DEBIAN/control" <<EOF
 Package: redeye
-Version: 1.0.1
+Version: 1.0.2
 Section: utils
 Priority: optional
 Architecture: $DEB_ARCH

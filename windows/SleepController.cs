@@ -1,8 +1,8 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 namespace RedEye;
@@ -10,24 +10,28 @@ namespace RedEye;
 public sealed class SavedPowerState
 {
     public bool Active { get; set; }
-    public bool HasLidSetting { get; set; } = true;
+    public bool ManagedByPowerScheme { get; set; }
+    public bool HasLidSetting { get; set; }
     public uint AcLidAction { get; set; } = 1;
     public uint DcLidAction { get; set; } = 1;
-    public bool HasStandbySetting { get; set; } = true;
+    public bool HasStandbySetting { get; set; }
     public uint AcStandbySeconds { get; set; } = 900;
     public uint DcStandbySeconds { get; set; } = 300;
-    public bool HasHibernateSetting { get; set; } = true;
+    public bool HasHibernateSetting { get; set; }
     public uint AcHibernateSeconds { get; set; } = 0;
     public uint DcHibernateSeconds { get; set; } = 0;
 }
 
 public sealed class SleepController
 {
-    private const string SubButtons = "4f971e89-eebd-4455-a8de-9e59040e7347";
-    private const string LidAction = "5ca83367-6e45-459f-a27b-476b1d01c936";
-    private const string SubSleep = "238c9fa8-0aad-41ed-83f4-97be242c8f20";
-    private const string StandbyIdle = "29f6c1db-86da-48c5-9f05-b04f29706a07";
-    private const string HibernateIdle = "9d7815a6-7ee4-497e-8888-515a05f02364";
+    private static Guid SubButtons = new("4f971e89-eebd-4455-a8de-9e59040e7347");
+    private static Guid LidAction = new("5ca83367-6e45-459f-a27b-476b1d01c936");
+    private static Guid SubSleep = new("238c9fa8-0aad-41ed-83f4-97be242c8f20");
+    private static Guid StandbyIdle = new("29f6c1db-86da-48c5-9f05-b04f29706a07");
+    private static Guid HibernateIdle = new("9d7815a6-7ee4-497e-8888-515a05f02364");
+
+    private const uint ErrorSuccess = 0;
+    private const uint ErrorAccessDenied = 5;
 
     private const uint EsContinuous = 0x80000000;
     private const uint EsSystemRequired = 0x00000001;
@@ -35,21 +39,69 @@ public sealed class SleepController
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AppRunName = "RedEye";
 
-    private static readonly Regex HexValueRegex = new(@"0x([0-9a-fA-F]{8})", RegexOptions.Compiled);
-
     private readonly string _statePath;
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint SetThreadExecutionState(uint esFlags);
 
-    public SleepController()
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerGetActiveScheme(IntPtr userRootPowerKey, out IntPtr activePolicyGuid);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerSetActiveScheme(IntPtr userRootPowerKey, ref Guid schemeGuid);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerReadACValueIndex(
+        IntPtr rootPowerKey,
+        ref Guid schemeGuid,
+        ref Guid subGroupGuid,
+        ref Guid powerSettingGuid,
+        out uint acValueIndex);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerReadDCValueIndex(
+        IntPtr rootPowerKey,
+        ref Guid schemeGuid,
+        ref Guid subGroupGuid,
+        ref Guid powerSettingGuid,
+        out uint dcValueIndex);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerWriteACValueIndex(
+        IntPtr rootPowerKey,
+        ref Guid schemeGuid,
+        ref Guid subGroupGuid,
+        ref Guid powerSettingGuid,
+        uint acValueIndex);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerWriteDCValueIndex(
+        IntPtr rootPowerKey,
+        ref Guid schemeGuid,
+        ref Guid subGroupGuid,
+        ref Guid powerSettingGuid,
+        uint dcValueIndex);
+
+    public SleepController(string? statePathOverride = null)
     {
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "RedEye"
-        );
-        Directory.CreateDirectory(dir);
-        _statePath = Path.Combine(dir, "state.json");
+        if (!string.IsNullOrWhiteSpace(statePathOverride))
+        {
+            var parent = Path.GetDirectoryName(statePathOverride);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            _statePath = statePathOverride;
+        }
+        else
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "RedEye"
+            );
+            Directory.CreateDirectory(dir);
+            _statePath = Path.Combine(dir, "state.json");
+        }
     }
 
     /// Must be called on a single persistent thread (the WPF UI thread) because Win32 execution state is per-thread.
@@ -85,97 +137,115 @@ public sealed class SleepController
     public bool ReadSleepDisabled()
     {
         var saved = LoadState();
-        var standby = QueryAcDc(SubSleep, StandbyIdle);
-        var lid = QueryAcDc(SubButtons, LidAction);
 
-        if (standby.HasValue)
+        // If user toggled awake in execution-state-only fallback mode, trust saved state
+        if (saved is { Active: true, ManagedByPowerScheme: false })
         {
-            bool standbyZero = standby.Value.ac == 0 && standby.Value.dc == 0;
-            bool lidZeroOrAbsent = !lid.HasValue || (lid.Value.ac == 0 && lid.Value.dc == 0);
-            bool allZero = standbyZero && lidZeroOrAbsent;
-
-            if (allZero) return true;
-            if (saved?.Active == true)
-            {
-                saved.Active = false;
-                SaveState(saved);
-            }
-            return false;
+            return true;
         }
+
+        if (TryGetActiveScheme(out Guid scheme))
+        {
+            var standby = ReadAcDc(ref scheme, ref SubSleep, ref StandbyIdle);
+            var lid = ReadAcDc(ref scheme, ref SubButtons, ref LidAction);
+
+            if (standby.HasValue)
+            {
+                bool standbyZero = standby.Value.ac == 0 && standby.Value.dc == 0;
+                bool lidZeroOrAbsent = !lid.HasValue || (lid.Value.ac == 0 && lid.Value.dc == 0);
+                if (standbyZero && lidZeroOrAbsent)
+                {
+                    return true;
+                }
+                if (saved is { Active: true, ManagedByPowerScheme: true })
+                {
+                    saved.Active = false;
+                    SaveState(saved);
+                }
+                return false;
+            }
+        }
+
         return saved?.Active ?? false;
     }
 
-    public (bool ok, bool isDisabled, string? error) SetSleepDisabled(bool disable)
+    /// Runs directly in the current process (or inside an elevated helper when allowElevate == false).
+    public (bool ok, bool isDisabled, string? error) SetSleepDisabled(bool disable, bool allowElevate = true)
     {
         try
         {
+            var existing = LoadState();
+
+            if (!TryGetActiveScheme(out Guid scheme))
+            {
+                // No readable power scheme (rare VM/policy): still honor via SetThreadExecutionState
+                var fallback = existing ?? new SavedPowerState();
+                fallback.Active = disable;
+                fallback.ManagedByPowerScheme = false;
+                SaveState(fallback);
+                return (true, disable, null);
+            }
+
             if (disable)
             {
-                var existing = LoadState();
-                var backup = existing is { Active: true } ? existing : CaptureCurrentBackup();
+                var backup = existing is { Active: true } ? existing : CaptureCurrentBackup(ref scheme);
+                var writeRes = ApplyAwakeScheme(ref scheme, backup);
+
+                if (writeRes == ErrorAccessDenied && allowElevate)
+                {
+                    // Persist backup first so the elevated helper restores the same state file
+                    SaveState(backup);
+                    var (elevOk, elevErr) = RunElevatedApply(disable: true, _statePath);
+                    if (elevOk)
+                    {
+                        backup.Active = true;
+                        backup.ManagedByPowerScheme = true;
+                        SaveState(backup);
+                        return (true, true, null);
+                    }
+                    // Even if UAC was declined, idle sleep lock still works via SetThreadExecutionState
+                    backup.Active = true;
+                    backup.ManagedByPowerScheme = false;
+                    SaveState(backup);
+                    return (true, true, elevErr ?? "Awake for idle sleep only (admin denied for lid-close setting).");
+                }
+
+                if (writeRes != ErrorSuccess)
+                {
+                    // Fallback to SetThreadExecutionState so the switch still keeps the PC awake while open
+                    backup.Active = true;
+                    backup.ManagedByPowerScheme = false;
+                    SaveState(backup);
+                    return (true, true, $"Partial awake mode (power scheme error {writeRes}).");
+                }
+
                 backup.Active = true;
+                backup.ManagedByPowerScheme = true;
                 SaveState(backup);
-
-                // Disable idle sleep on AC & DC (fallback to /change on systems without S3 STANDBYIDLE)
-                if (backup.HasStandbySetting)
-                {
-                    RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} 0");
-                    RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} 0");
-                }
-                else
-                {
-                    TryRunPowerCfg("/change standby-timeout-ac 0");
-                    TryRunPowerCfg("/change standby-timeout-dc 0");
-                }
-
-                // Best-effort: desktops may lack lid-close setting, and hibernation may be disabled via `powercfg /h off`
-                if (backup.HasLidSetting)
-                {
-                    TryRunPowerCfg($"/setacvalueindex SCHEME_CURRENT {SubButtons} {LidAction} 0");
-                    TryRunPowerCfg($"/setdcvalueindex SCHEME_CURRENT {SubButtons} {LidAction} 0");
-                }
-                if (backup.HasHibernateSetting)
-                {
-                    TryRunPowerCfg($"/setacvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} 0");
-                    TryRunPowerCfg($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} 0");
-                }
-
-                RunPowerCfgOrThrow("/setactive SCHEME_CURRENT");
                 return (true, true, null);
             }
             else
             {
-                var backup = LoadState() ?? new SavedPowerState();
-                uint acLid = backup.AcLidAction == 0 && backup.DcLidAction == 0 ? 1u : backup.AcLidAction;
-                uint dcLid = backup.AcLidAction == 0 && backup.DcLidAction == 0 ? 1u : backup.DcLidAction;
-                uint acStandby = backup.AcStandbySeconds == 0 && backup.DcStandbySeconds == 0 ? 900u : backup.AcStandbySeconds;
-                uint dcStandby = backup.AcStandbySeconds == 0 && backup.DcStandbySeconds == 0 ? 300u : backup.DcStandbySeconds;
-
-                if (backup.HasStandbySetting)
+                var backup = existing ?? new SavedPowerState();
+                if (backup.ManagedByPowerScheme)
                 {
-                    RunPowerCfgOrThrow($"/setacvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} {acStandby}");
-                    RunPowerCfgOrThrow($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {StandbyIdle} {dcStandby}");
+                    var writeRes = RestoreNormalScheme(ref scheme, backup);
+                    if (writeRes == ErrorAccessDenied && allowElevate)
+                    {
+                        var (elevOk, elevErr) = RunElevatedApply(disable: false, _statePath);
+                        if (!elevOk)
+                        {
+                            return (false, ReadSleepDisabled(), elevErr ?? "Administrator permission required to restore power settings.");
+                        }
+                    }
+                    else if (writeRes != ErrorSuccess)
+                    {
+                        return (false, ReadSleepDisabled(), $"Could not restore Windows power scheme (error {writeRes}).");
+                    }
                 }
-                else
-                {
-                    TryRunPowerCfg($"/change standby-timeout-ac {acStandby / 60}");
-                    TryRunPowerCfg($"/change standby-timeout-dc {dcStandby / 60}");
-                }
-
-                if (backup.HasLidSetting)
-                {
-                    TryRunPowerCfg($"/setacvalueindex SCHEME_CURRENT {SubButtons} {LidAction} {acLid}");
-                    TryRunPowerCfg($"/setdcvalueindex SCHEME_CURRENT {SubButtons} {LidAction} {dcLid}");
-                }
-                if (backup.HasHibernateSetting)
-                {
-                    TryRunPowerCfg($"/setacvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} {backup.AcHibernateSeconds}");
-                    TryRunPowerCfg($"/setdcvalueindex SCHEME_CURRENT {SubSleep} {HibernateIdle} {backup.DcHibernateSeconds}");
-                }
-
-                RunPowerCfgOrThrow("/setactive SCHEME_CURRENT");
 
                 backup.Active = false;
+                backup.ManagedByPowerScheme = false;
                 SaveState(backup);
                 return (true, false, null);
             }
@@ -188,13 +258,15 @@ public sealed class SleepController
 
     public string RunSelfCheck()
     {
-        var standby = QueryAcDc(SubSleep, StandbyIdle);
-        var lid = QueryAcDc(SubButtons, LidAction);
-        var hibernate = QueryAcDc(SubSleep, HibernateIdle);
+        bool hasScheme = TryGetActiveScheme(out Guid scheme);
+        (uint ac, uint dc)? standby = hasScheme ? ReadAcDc(ref scheme, ref SubSleep, ref StandbyIdle) : null;
+        (uint ac, uint dc)? lid = hasScheme ? ReadAcDc(ref scheme, ref SubButtons, ref LidAction) : null;
+        (uint ac, uint dc)? hibernate = hasScheme ? ReadAcDc(ref scheme, ref SubSleep, ref HibernateIdle) : null;
         bool disabled = ReadSleepDisabled();
         return JsonSerializer.Serialize(new
         {
             platform = "windows",
+            hasActiveScheme = hasScheme,
             sleepDisabled = disabled,
             hasStandby = standby.HasValue,
             hasLid = lid.HasValue,
@@ -202,15 +274,139 @@ public sealed class SleepController
         });
     }
 
-    private SavedPowerState CaptureCurrentBackup()
+    public (bool ok, string report) RunToggleRoundTripTest()
     {
-        var lid = QueryAcDc(SubButtons, LidAction);
-        var standby = QueryAcDc(SubSleep, StandbyIdle);
-        var hibernate = QueryAcDc(SubSleep, HibernateIdle);
+        bool initial = ReadSleepDisabled();
+        var (okOn, stateOn, errOn) = SetSleepDisabled(true, allowElevate: false);
+        bool readOn = ReadSleepDisabled();
+        var (okOff, stateOff, errOff) = SetSleepDisabled(initial, allowElevate: false);
+        bool readOff = ReadSleepDisabled();
+
+        bool passed = okOn && stateOn && readOn && okOff && (stateOff == initial) && (readOff == initial);
+        string report = JsonSerializer.Serialize(new
+        {
+            passed,
+            initial,
+            okOn,
+            stateOn,
+            readOn,
+            errOn,
+            okOff,
+            stateOff,
+            readOff,
+            errOff
+        });
+        return (passed, report);
+    }
+
+    private uint ApplyAwakeScheme(ref Guid scheme, SavedPowerState backup)
+    {
+        uint firstErr = ErrorSuccess;
+
+        if (backup.HasStandbySetting)
+        {
+            uint r1 = PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref SubSleep, ref StandbyIdle, 0);
+            uint r2 = PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref SubSleep, ref StandbyIdle, 0);
+            if (r1 == ErrorAccessDenied || r2 == ErrorAccessDenied) return ErrorAccessDenied;
+            if (r1 != ErrorSuccess) firstErr = r1;
+            else if (r2 != ErrorSuccess) firstErr = r2;
+        }
+
+        if (backup.HasLidSetting)
+        {
+            uint r1 = PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref SubButtons, ref LidAction, 0);
+            uint r2 = PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref SubButtons, ref LidAction, 0);
+            if (r1 == ErrorAccessDenied || r2 == ErrorAccessDenied) return ErrorAccessDenied;
+        }
+
+        if (backup.HasHibernateSetting)
+        {
+            uint r1 = PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref SubSleep, ref HibernateIdle, 0);
+            uint r2 = PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref SubSleep, ref HibernateIdle, 0);
+            if (r1 == ErrorAccessDenied || r2 == ErrorAccessDenied) return ErrorAccessDenied;
+        }
+
+        uint apply = PowerSetActiveScheme(IntPtr.Zero, ref scheme);
+        if (apply == ErrorAccessDenied) return ErrorAccessDenied;
+        return firstErr != ErrorSuccess ? firstErr : apply;
+    }
+
+    private uint RestoreNormalScheme(ref Guid scheme, SavedPowerState backup)
+    {
+        uint acLid = backup.AcLidAction == 0 && backup.DcLidAction == 0 ? 1u : backup.AcLidAction;
+        uint dcLid = backup.AcLidAction == 0 && backup.DcLidAction == 0 ? 1u : backup.DcLidAction;
+        uint acStandby = backup.AcStandbySeconds == 0 && backup.DcStandbySeconds == 0 ? 900u : backup.AcStandbySeconds;
+        uint dcStandby = backup.AcStandbySeconds == 0 && backup.DcStandbySeconds == 0 ? 300u : backup.DcStandbySeconds;
+
+        uint firstErr = ErrorSuccess;
+
+        if (backup.HasStandbySetting)
+        {
+            uint r1 = PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref SubSleep, ref StandbyIdle, acStandby);
+            uint r2 = PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref SubSleep, ref StandbyIdle, dcStandby);
+            if (r1 == ErrorAccessDenied || r2 == ErrorAccessDenied) return ErrorAccessDenied;
+            if (r1 != ErrorSuccess) firstErr = r1;
+            else if (r2 != ErrorSuccess) firstErr = r2;
+        }
+
+        if (backup.HasLidSetting)
+        {
+            uint r1 = PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref SubButtons, ref LidAction, acLid);
+            uint r2 = PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref SubButtons, ref LidAction, dcLid);
+            if (r1 == ErrorAccessDenied || r2 == ErrorAccessDenied) return ErrorAccessDenied;
+        }
+
+        if (backup.HasHibernateSetting)
+        {
+            uint r1 = PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref SubSleep, ref HibernateIdle, backup.AcHibernateSeconds);
+            uint r2 = PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref SubSleep, ref HibernateIdle, backup.DcHibernateSeconds);
+            if (r1 == ErrorAccessDenied || r2 == ErrorAccessDenied) return ErrorAccessDenied;
+        }
+
+        uint apply = PowerSetActiveScheme(IntPtr.Zero, ref scheme);
+        if (apply == ErrorAccessDenied) return ErrorAccessDenied;
+        return firstErr != ErrorSuccess ? firstErr : apply;
+    }
+
+    private static (bool ok, string? error) RunElevatedApply(bool disable, string statePath)
+    {
+        var exe = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exe)) return (false, "Could not locate RedEye executable.");
+
+        try
+        {
+            var flag = disable ? "--apply-awake" : "--apply-normal";
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = $"{flag} --state-path \"{statePath}\"",
+                UseShellExecute = true,
+                Verb = "runas"
+            });
+            if (proc == null) return (false, "Failed to start elevated helper.");
+            proc.WaitForExit();
+            return proc.ExitCode == 0 ? (true, null) : (false, $"Elevated apply failed (exit {proc.ExitCode}).");
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            return (false, "Administrator prompt was cancelled.");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private SavedPowerState CaptureCurrentBackup(ref Guid scheme)
+    {
+        var lid = ReadAcDc(ref scheme, ref SubButtons, ref LidAction);
+        var standby = ReadAcDc(ref scheme, ref SubSleep, ref StandbyIdle);
+        var hibernate = ReadAcDc(ref scheme, ref SubSleep, ref HibernateIdle);
 
         return new SavedPowerState
         {
             Active = false,
+            ManagedByPowerScheme = false,
             HasLidSetting = lid.HasValue,
             AcLidAction = lid?.ac ?? 1,
             DcLidAction = lid?.dc ?? 1,
@@ -223,60 +419,34 @@ public sealed class SleepController
         };
     }
 
-    private static (uint ac, uint dc)? QueryAcDc(string subGroup, string setting)
+    private static bool TryGetActiveScheme(out Guid scheme)
     {
-        var (exit, stdout, _) = RunPowerCfg($"/q SCHEME_CURRENT {subGroup} {setting}");
-        if (exit != 0 || string.IsNullOrWhiteSpace(stdout)) return null;
+        scheme = Guid.Empty;
+        IntPtr ptr = IntPtr.Zero;
+        if (PowerGetActiveScheme(IntPtr.Zero, out ptr) != ErrorSuccess || ptr == IntPtr.Zero)
+        {
+            return false;
+        }
+        try
+        {
+            scheme = Marshal.PtrToStructure<Guid>(ptr);
+            return true;
+        }
+        finally
+        {
+            LocalFree(ptr);
+        }
+    }
 
-        // Locale-independent: last two 8-digit hex values in `powercfg /q` are Current AC and Current DC.
-        var matches = HexValueRegex.Matches(stdout);
-        if (matches.Count < 2) return null;
-
-        var acHex = matches[^2].Groups[1].Value;
-        var dcHex = matches[^1].Groups[1].Value;
-        if (uint.TryParse(acHex, System.Globalization.NumberStyles.HexNumber, null, out uint ac) &&
-            uint.TryParse(dcHex, System.Globalization.NumberStyles.HexNumber, null, out uint dc))
+    private static (uint ac, uint dc)? ReadAcDc(ref Guid scheme, ref Guid subGroup, ref Guid setting)
+    {
+        uint r1 = PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref subGroup, ref setting, out uint ac);
+        uint r2 = PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref subGroup, ref setting, out uint dc);
+        if (r1 == ErrorSuccess && r2 == ErrorSuccess)
         {
             return (ac, dc);
         }
         return null;
-    }
-
-    private static bool TryRunPowerCfg(string arguments)
-    {
-        var (exit, _, _) = RunPowerCfg(arguments);
-        return exit == 0;
-    }
-
-    private static void RunPowerCfgOrThrow(string arguments)
-    {
-        var (exit, stdout, stderr) = RunPowerCfg(arguments);
-        if (exit != 0)
-        {
-            var detail = !string.IsNullOrWhiteSpace(stderr) ? stderr : stdout;
-            throw new InvalidOperationException(
-                string.IsNullOrWhiteSpace(detail) ? $"powercfg exited with code {exit}" : detail.Trim()
-            );
-        }
-    }
-
-    private static (int exitCode, string stdout, string stderr) RunPowerCfg(string arguments)
-    {
-        using var proc = new Process();
-        proc.StartInfo = new ProcessStartInfo
-        {
-            FileName = Path.Combine(Environment.SystemDirectory, "powercfg.exe"),
-            Arguments = arguments,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-        proc.Start();
-        var stdout = proc.StandardOutput.ReadToEnd();
-        var stderr = proc.StandardError.ReadToEnd();
-        proc.WaitForExit();
-        return (proc.ExitCode, stdout, stderr);
     }
 
     private SavedPowerState? LoadState()

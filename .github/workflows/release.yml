@@ -53,15 +53,15 @@ jobs:
       - name: Build Windows single-file executable
         shell: pwsh
         run: ./windows/build.ps1 -Runtime ${{ matrix.rid }}
-      - name: Smoke-test Windows x64 binary against real powercfg
+      - name: Smoke-test Windows x64 toggle round-trip & WPF click handling
         if: matrix.rid == 'win-x64'
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath ".\dist\RedEye-Windows-x64.exe" -ArgumentList "--check","--check-out","win-check.json" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "Self-check exited with code $($p.ExitCode)" }
-          $json = Get-Content win-check.json -Raw
+          $p = Start-Process -FilePath ".\dist\RedEye-Windows-x64.exe" -ArgumentList "--check","--check-toggle","--check-out","win-check.json" -Wait -PassThru
+          $json = if (Test-Path win-check.json) { Get-Content win-check.json -Raw } else { "<missing>" }
           Write-Host "Windows self-check: $json"
-          if ($json -notmatch '"platform":"windows"') { throw "Unexpected check output: $json" }
+          if ($p.ExitCode -ne 0) { throw "Self-check exited with code $($p.ExitCode): $json" }
+          if ($json -notmatch '"uiOk":true' -or $json -notmatch '"passed":true') { throw "Toggle/UI test failed: $json" }
       - uses: actions/upload-artifact@v7
         with:
           name: redeye-windows-${{ matrix.rid }}
@@ -128,10 +128,10 @@ jobs:
 
           Keep your Mac, Windows PC, or Linux laptop awake — even with the lid closed — from a single click in your top bar or minimal toggle dashboard.
 
-          ### What's New in v1.0.1
-          - **Windows:** Fixed `SetThreadExecutionState` to run consistently on the persistent UI thread, made `LIDACTION`/`HIBERNATEIDLE`/non-S3 `STANDBYIDLE` graceful on desktops & VMs, and mutated the system-tray `ContextMenuStrip` in place (no handle leak or menu dismissal on poll).
-          - **Linux:** Built on Ubuntu 22.04 (`glibc 2.34` floor) for broader distro compatibility (Ubuntu 22.04+, Debian 12+, Fedora, Arch), switched Polkit `pkexec` setup to non-blocking async `GSubprocess`, and reaped `systemd-inhibit` cleanly via `g_child_watch_add`.
-          - **macOS:** Added `trap` temp-file cleanup in the 1-click setup script and verified `--check` self-test on both Apple Silicon (`arm64`) and Intel (`x86_64`).
+          ### What's New in v1.0.2
+          - **Windows Toggle Switch fix:** Replaced `<Border MouseLeftButtonUp>` with native WPF `<Button>` controls and restricted `DragMove()` to background clicks only — fixes clicking the Toggle Switch or Mug doing nothing because `DragMove()` previously swallowed `MouseLeftButtonUp`.
+          - **Windows native `powrprof.dll` backend:** Replaced `powercfg.exe` shell parsing with direct Win32 `powrprof.dll` (`PowerRead/WriteAC/DCValueIndex` + `PowerSetActiveScheme`), automatic UAC elevation fallback (`--apply-awake`/`--apply-normal`) if Windows denies non-admin power scheme writes, and graceful `SetThreadExecutionState` fallback if UAC is cancelled.
+          - **Windows CI verification:** Added automated `--check-toggle` (full ON → read → OFF round-trip + WPF click wiring) executed live on `windows-latest`.
 
           ### Downloads
           - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)
@@ -148,6 +148,7 @@ jobs:
           )
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "$REPO" release-artifacts/* --clobber
+            gh release edit "$TAG" -R "$REPO" --draft=false --latest --notes "$NOTES"
           else
-            gh release create "$TAG" -R "$REPO" release-artifacts/* --title "RedEye $TAG" --notes "$NOTES"
+            gh release create "$TAG" -R "$REPO" release-artifacts/* --title "RedEye $TAG" --latest --notes "$NOTES"
           fi

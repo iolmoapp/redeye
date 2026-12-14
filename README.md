@@ -22,7 +22,7 @@ Grab the ready-to-run package for your platform from [**GitHub Releases**](https
 | Platform | Download | What It Runs Under the Hood |
 | :--- | :--- | :--- |
 | **macOS** (Apple Silicon & Intel) | `RedEye-macOS-Universal.dmg` / `.zip` | `sudo pmset -a disablesleep 1` / `0` via scoped `/etc/sudoers.d/redeye-disablesleep` |
-| **Windows 10 / 11** (`x64` & `arm64`) | `RedEye-Windows-x64.exe` / `arm64.exe` | `powercfg` (`LIDACTION`, `STANDBYIDLE`, `HIBERNATEIDLE` AC/DC → `0`, restored on off) + `SetThreadExecutionState` |
+| **Windows 10 / 11** (`x64` & `arm64`) | `RedEye-Windows-x64.exe` / `arm64.exe` | Native `powrprof.dll` (`LIDACTION`, `STANDBYIDLE`, `HIBERNATEIDLE` AC/DC → `0`, restored on off; automatic UAC fallback if restricted) + `SetThreadExecutionState` |
 | **Linux** (Ubuntu / Debian) | `RedEye-Linux-x86_64.deb` / `arm64.deb` | `systemctl mask/unmask sleep.target suspend.target hibernate.target hybrid-sleep.target` + `systemd-inhibit` lid lock |
 | **Linux** (Fedora / Arch / other) | `RedEye-Linux-x86_64.tar.gz` / `arm64.tar.gz` | Same `systemd` backend; run `./install.sh` inside the extracted folder |
 

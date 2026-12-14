@@ -39,7 +39,8 @@ public partial class MainWindow : Window
             ? new SolidColorBrush(MediaColor.FromArgb(120, 255, 173, 56))
             : new SolidColorBrush(MediaColor.FromArgb(30, 255, 255, 255));
 
-        ToggleTrack.IsEnabled = !isBusy;
+        ToggleButton.IsEnabled = !isBusy;
+        MugButton.IsEnabled = !isBusy;
         ToggleTrack.Opacity = isBusy ? 0.65 : 1.0;
 
         if (isAwake)
@@ -55,11 +56,11 @@ public partial class MainWindow : Window
             ToggleTrack.Background = new SolidColorBrush(MediaColor.FromRgb(43, 46, 56));
         }
 
-        var anim = new DoubleAnimation(isAwake ? 54 : 4, TimeSpan.FromMilliseconds(220))
+        var anim = new DoubleAnimation(isAwake ? 50 : 0, TimeSpan.FromMilliseconds(220))
         {
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
         };
-        ToggleThumb.BeginAnimation(Canvas.LeftProperty, anim);
+        ThumbTransform.BeginAnimation(TranslateTransform.XProperty, anim);
 
         if (!string.IsNullOrWhiteSpace(error))
         {
@@ -89,12 +90,24 @@ public partial class MainWindow : Window
         base.OnClosing(e);
     }
 
-    private void Window_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    private void Background_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ChangedButton == MouseButton.Left)
+        // Only drag when clicking background areas; Button controls handle their own clicks
+        if (e.ChangedButton == MouseButton.Left && e.ButtonState == MouseButtonState.Pressed && !IsInsideButton(e.OriginalSource as DependencyObject))
         {
             DragMove();
         }
+    }
+
+    private static bool IsInsideButton(DependencyObject? source)
+    {
+        var current = source;
+        while (current != null)
+        {
+            if (current is System.Windows.Controls.Primitives.ButtonBase) return true;
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return false;
     }
 
     private void CloseButton_Click(object sender, RoutedEventArgs e)
@@ -102,9 +115,8 @@ public partial class MainWindow : Window
         Hide();
     }
 
-    private void ToggleTarget_Click(object sender, MouseButtonEventArgs e)
+    private void ToggleButton_Click(object sender, RoutedEventArgs e)
     {
-        e.Handled = true;
         _onToggle();
     }
 }

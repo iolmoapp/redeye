@@ -3,6 +3,7 @@ using System.IO;
 using System.Reflection;
 using System.Threading;
 using System.Windows;
+using System.Windows.Controls.Primitives;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
@@ -29,12 +30,26 @@ public partial class App : System.Windows.Application
     private bool _isSleepDisabled;
     private bool _hasInitializedState;
     private bool _isBusy;
+    private int _stateGeneration;
+    private string? _lastMessage;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
-        // Headless CI / diagnostic self-check: verifies embedded icons & live powercfg query
+        // Elevated one-shot helper modes (invoked via UAC only if power scheme writes return ACCESS_DENIED)
+        if (e.Args.Any(a => a.Equals("--apply-awake", StringComparison.OrdinalIgnoreCase)) ||
+            e.Args.Any(a => a.Equals("--apply-normal", StringComparison.OrdinalIgnoreCase)))
+        {
+            bool targetAwake = e.Args.Any(a => a.Equals("--apply-awake", StringComparison.OrdinalIgnoreCase));
+            var statePath = GetArgValue(e.Args, "--state-path");
+            var elevatedController = new SleepController(statePath);
+            var (ok, _, _) = elevatedController.SetSleepDisabled(targetAwake, allowElevate: false);
+            Environment.Exit(ok ? 0 : 1);
+            return;
+        }
+
+        // Headless CI / diagnostic self-check: verifies embedded icons, live powrprof.dll toggle round-trip & WPF click wiring
         if (e.Args.Any(a => a.Equals("--check", StringComparison.OrdinalIgnoreCase)))
         {
             using var awake = LoadEmbeddedIcon("RedEye.tray-awake.ico");
@@ -44,12 +59,30 @@ public partial class App : System.Windows.Application
                 Environment.Exit(2);
                 return;
             }
+
             var report = _controller.RunSelfCheck();
-            var outArg = e.Args.SkipWhile(a => !a.Equals("--check-out", StringComparison.OrdinalIgnoreCase)).Skip(1).FirstOrDefault();
-            if (!string.IsNullOrEmpty(outArg))
+            var outArg = GetArgValue(e.Args, "--check-out");
+
+            if (e.Args.Any(a => a.Equals("--check-toggle", StringComparison.OrdinalIgnoreCase)))
             {
-                File.WriteAllText(outArg, report);
+                var (toggleOk, toggleReport) = _controller.RunToggleRoundTripTest();
+
+                // Verify WPF MainWindow ToggleButton & MugButton click handlers fire cleanly
+                int clickCount = 0;
+                var testWin = new MainWindow(() => clickCount++, initialAwake: false);
+                testWin.ToggleButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                testWin.MugButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                testWin.UpdateState(true, false, null);
+                bool uiOk = clickCount == 2 && testWin.StatusText.Text == "Staying Awake";
+                testWin.ForceClose();
+
+                report = $"{{\"selfCheck\":{report},\"toggleTest\":{toggleReport},\"uiClicks\":{clickCount},\"uiOk\":{(uiOk ? "true" : "false")}}}";
+                if (!string.IsNullOrEmpty(outArg)) File.WriteAllText(outArg, report);
+                Environment.Exit(toggleOk && uiOk ? 0 : 3);
+                return;
             }
+
+            if (!string.IsNullOrEmpty(outArg)) File.WriteAllText(outArg, report);
             Environment.Exit(0);
             return;
         }
@@ -136,30 +169,41 @@ public partial class App : System.Windows.Application
     {
         if (_isBusy) return;
         _isBusy = true;
+        _stateGeneration++;
+        _lastMessage = null;
         _dashboard?.UpdateState(_isSleepDisabled, true, null);
 
         bool target = !_isSleepDisabled;
         var (ok, actual, error) = await Task.Run(() => _controller.SetSleepDisabled(target));
 
         _isBusy = false;
+        _stateGeneration++;
         _isSleepDisabled = actual;
         _hasInitializedState = true;
+        _lastMessage = error;
 
         // Always update Win32 per-thread execution state on the persistent UI thread
         _controller.ApplyThreadExecutionState(_isSleepDisabled);
 
         UpdateTrayInPlace();
-        _dashboard?.UpdateState(_isSleepDisabled, false, ok ? null : error);
+        _dashboard?.UpdateState(_isSleepDisabled, false, _lastMessage);
         if (!ok && (_dashboard == null || !_dashboard.IsVisible))
         {
             ShowDashboard();
-            _dashboard?.UpdateState(_isSleepDisabled, false, error);
+            _dashboard?.UpdateState(_isSleepDisabled, false, _lastMessage);
         }
     }
 
     private async void RefreshState(bool forceUpdate)
     {
+        if (_isBusy) return;
+        int gen = _stateGeneration;
+
         bool disabled = await Task.Run(() => _controller.ReadSleepDisabled());
+
+        // Discard stale poll result if a user toggle started or finished while reading
+        if (_isBusy || gen != _stateGeneration) return;
+
         bool changed = !_hasInitializedState || disabled != _isSleepDisabled;
         _hasInitializedState = true;
         _isSleepDisabled = disabled;
@@ -170,7 +214,7 @@ public partial class App : System.Windows.Application
         if (changed || forceUpdate)
         {
             UpdateTrayInPlace();
-            _dashboard?.UpdateState(_isSleepDisabled, _isBusy, null);
+            _dashboard?.UpdateState(_isSleepDisabled, _isBusy, _lastMessage);
         }
     }
 
@@ -245,6 +289,18 @@ public partial class App : System.Windows.Application
         _instanceMutex?.ReleaseMutex();
         _instanceMutex?.Dispose();
         Shutdown();
+    }
+
+    private static string? GetArgValue(string[] args, string flag)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i].Equals(flag, StringComparison.OrdinalIgnoreCase))
+            {
+                return args[i + 1];
+            }
+        }
+        return null;
     }
 
     private static Icon? LoadEmbeddedIcon(string resourceName)
