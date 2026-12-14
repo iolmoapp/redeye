@@ -18,14 +18,14 @@ permissions:
 jobs:
   build-macos:
     name: macOS (Universal arm64 + x86_64)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - name: Build macOS Universal App, DMG, and ZIP
         run: |
           chmod +x macos/build.sh
           ./macos/build.sh
-      - name: Smoke-test Universal binary on Apple Silicon (arm64)
+      - name: Smoke-test Universal binary
         run: |
           lipo -info macos/build/RedEye.app/Contents/MacOS/RedEye
           OUT=$(./macos/build/RedEye.app/Contents/MacOS/RedEye --check)
