@@ -70,8 +70,8 @@ public partial class App : System.Windows.Application
                 // Verify WPF MainWindow ToggleButton & MugButton click handlers fire cleanly
                 int clickCount = 0;
                 var testWin = new MainWindow(() => clickCount++, initialAwake: false);
-                testWin.ToggleButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-                testWin.MugButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                testWin.ToggleButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                testWin.MugButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                 testWin.UpdateState(true, false, null);
                 bool uiOk = clickCount == 2 && testWin.StatusText.Text == "Staying Awake";
                 testWin.ForceClose();
