@@ -41,6 +41,7 @@ typedef struct {
     bool updating_switch;
     GPid inhibit_pid;
     guint inhibit_watch_id;
+    int gui_test_exit;
 } RedEyeApp;
 
 static RedEyeApp G = {0};
@@ -651,13 +652,60 @@ static int run_self_check(void) {
     return icons_ok ? 0 : 2;
 }
 
+static gboolean run_gui_test_idle(gpointer user_data) {
+    (void)user_data;
+
+    bool window_visible = G.window != NULL && gtk_widget_get_visible(G.window);
+    bool widgets_ok = G.mug_image != NULL && G.toggle_switch != NULL && G.status_label != NULL && G.indicator != NULL;
+    bool initial_awake = read_sleep_disabled();
+
+    // Emit the real GtkSwitch "state-set" signal to test ON -> read -> OFF through GTK + systemctl
+    gboolean handled = FALSE;
+    g_signal_emit_by_name(G.toggle_switch, "state-set", TRUE, &handled);
+    bool after_on_awake = G.is_awake && read_sleep_disabled();
+    bool on_switch_active = gtk_switch_get_active(GTK_SWITCH(G.toggle_switch));
+    char on_label[64] = {0};
+    snprintf(on_label, sizeof(on_label), "%s", gtk_label_get_text(GTK_LABEL(G.status_label)));
+
+    handled = FALSE;
+    g_signal_emit_by_name(G.toggle_switch, "state-set", initial_awake ? TRUE : FALSE, &handled);
+    bool after_off_awake = G.is_awake || read_sleep_disabled();
+    bool off_switch_active = gtk_switch_get_active(GTK_SWITCH(G.toggle_switch));
+    char off_label[64] = {0};
+    snprintf(off_label, sizeof(off_label), "%s", gtk_label_get_text(GTK_LABEL(G.status_label)));
+
+    bool passed = window_visible && widgets_ok && G.setup_complete &&
+                  after_on_awake && on_switch_active && strcmp(on_label, "Staying Awake") == 0 &&
+                  (after_off_awake == initial_awake) && (off_switch_active == initial_awake) &&
+                  strcmp(off_label, initial_awake ? "Staying Awake" : "Sleep Enabled") == 0;
+
+    printf("{\"platform\":\"linux\",\"guiTestPassed\":%s,\"windowVisible\":%s,\"widgetsOk\":%s,\"setupComplete\":%s,\"initialAwake\":%s,\"afterOnAwake\":%s,\"afterOffAwake\":%s,\"onLabel\":\"%s\",\"offLabel\":\"%s\"}\n",
+           passed ? "true" : "false",
+           window_visible ? "true" : "false",
+           widgets_ok ? "true" : "false",
+           G.setup_complete ? "true" : "false",
+           initial_awake ? "true" : "false",
+           after_on_awake ? "true" : "false",
+           after_off_awake ? "true" : "false",
+           on_label,
+           off_label);
+    fflush(stdout);
+
+    G.gui_test_exit = passed ? 0 : 3;
+    stop_lid_inhibitor(true);
+    g_application_quit(G_APPLICATION(G.app));
+    return G_SOURCE_REMOVE;
+}
+
 static int on_command_line(GApplication *application, GApplicationCommandLine *cmdline, gpointer user_data) {
     (void)user_data;
     int argc = 0;
     char **argv = g_application_command_line_get_arguments(cmdline, &argc);
     bool background = false;
+    bool check_gui = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--background") == 0) background = true;
+        if (strcmp(argv[i], "--check-gui") == 0) check_gui = true;
     }
     g_strfreev(argv);
 
@@ -669,11 +717,16 @@ static int on_command_line(GApplication *application, GApplicationCommandLine *c
         G.is_awake = read_sleep_disabled();
         if (G.is_awake) start_lid_inhibitor();
         update_ui(NULL);
-        g_timeout_add_seconds(10, on_poll_timer, NULL);
+        if (!check_gui) {
+            g_timeout_add_seconds(10, on_poll_timer, NULL);
+        }
     }
 
-    if (!background) {
+    if (!background || check_gui) {
         show_dashboard();
+    }
+    if (check_gui) {
+        g_idle_add(run_gui_test_idle, NULL);
     }
     return 0;
 }
@@ -690,5 +743,5 @@ int main(int argc, char **argv) {
     int status = g_application_run(G_APPLICATION(G.app), argc, argv);
     stop_lid_inhibitor(true);
     g_object_unref(G.app);
-    return status;
+    return G.gui_test_exit != 0 ? G.gui_test_exit : status;
 }

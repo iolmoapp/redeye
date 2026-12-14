@@ -80,20 +80,23 @@ jobs:
             runner: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v7
-      - name: Install GTK3 & AppIndicator dev headers
+      - name: Install GTK3, AppIndicator & Xvfb test packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev
+          sudo apt-get install -y build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev xvfb dbus-x11
       - name: Build Linux .deb and .tar.gz
         run: |
           chmod +x linux/build.sh
           ./linux/build.sh
-      - name: Smoke-test .deb installation & binary self-check
+      - name: Smoke-test .deb installation & headless GTK3 + GtkSwitch toggle under Xvfb
         run: |
           sudo apt-get install -y ./dist/RedEye-Linux-${{ matrix.arch }}.deb
           OUT=$(/usr/bin/redeye --check)
-          echo "$OUT"
+          echo "Linux --check: $OUT"
           echo "$OUT" | grep -q '"iconsOk":true'
+          GUI_OUT=$(dbus-run-session -- xvfb-run -a /usr/bin/redeye --check-gui)
+          echo "Linux --check-gui: $GUI_OUT"
+          echo "$GUI_OUT" | grep -q '"guiTestPassed":true'
       - uses: actions/upload-artifact@v7
         with:
           name: redeye-linux-${{ matrix.arch }}
