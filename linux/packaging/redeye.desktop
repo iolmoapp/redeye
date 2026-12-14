@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RedEye
+GenericName=Sleep Control
+Comment=One-click system sleep lock for your top bar
+Exec=/usr/bin/redeye
+Icon=redeye
+Terminal=false
+Categories=Utility;System;
+Keywords=sleep;awake;caffeine;suspend;lid;pmset;
+StartupNotify=false

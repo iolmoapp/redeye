@@ -1,0 +1,121 @@
+name: Build & Release RedEye
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: macOS (Universal arm64 + x86_64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build macOS Universal App, DMG, and ZIP
+        run: |
+          chmod +x macos/build.sh
+          ./macos/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: redeye-macos
+          path: |
+            dist/RedEye-macOS-Universal.dmg
+            dist/RedEye-macOS-Universal.zip
+
+  build-windows:
+    name: Windows (${{ matrix.rid }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build Windows single-file executable
+        shell: pwsh
+        run: ./windows/build.ps1 -Runtime ${{ matrix.rid }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: redeye-windows-${{ matrix.rid }}
+          path: dist/RedEye-Windows-*.exe
+
+  build-linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK3 & AppIndicator dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev
+      - name: Build Linux .deb and .tar.gz
+        run: |
+          chmod +x linux/build.sh
+          ./linux/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: redeye-linux-${{ matrix.arch }}
+          path: |
+            dist/RedEye-Linux-*.deb
+            dist/RedEye-Linux-*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        working-directory: release-artifacts
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          NOTES=$(cat <<'EOF'
+          ## RedEye — One-Click System Sleep Lock
+
+          Keep your Mac, Windows PC, or Linux laptop awake — even with the lid closed — from a single click in your top bar or minimal toggle dashboard.
+
+          ### Downloads
+          - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)
+          - **Windows 10 / 11 (x64):** `RedEye-Windows-x64.exe`
+          - **Windows 11 (ARM64):** `RedEye-Windows-arm64.exe`
+          - **Linux Debian / Ubuntu (x86_64 / ARM64):** `RedEye-Linux-x86_64.deb` / `RedEye-Linux-arm64.deb`
+          - **Linux Portable (Fedora / Arch / other systemd):** `RedEye-Linux-x86_64.tar.gz` / `RedEye-Linux-arm64.tar.gz`
+
+          ### Notes
+          - **macOS:** First launch may prompt Gatekeeper (ad-hoc signed). Open via right-click → **Open** (or `xattr -dr com.apple.quarantine /Applications/RedEye.app`), then click **Enable Sleep Control** once.
+          - **Windows:** Runs directly with zero setup needed; restores your original lid-close and sleep timers automatically when turned off.
+          - **Linux:** Click **Enable Sleep Control** once to authorize scoped `systemctl mask/unmask` via Polkit.
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/* --clobber
+          else
+            gh release create "$TAG" release-artifacts/* --title "RedEye $TAG" --notes "$NOTES"
+          fi

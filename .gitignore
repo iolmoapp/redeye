@@ -1,0 +1,12 @@
+.DS_Store
+dist/
+build/
+*.dmg
+*.zip
+*.deb
+*.tar.gz
+*.exe
+windows/bin/
+windows/obj/
+linux/build/
+macos/build/
