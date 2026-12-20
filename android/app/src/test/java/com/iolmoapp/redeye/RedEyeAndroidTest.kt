@@ -286,8 +286,8 @@ class RedEyeAndroidTest {
     ) : ShizukuBackend {
         var binderAlive = false
         var preV11 = false
-        var version = 13
-        var uid = 2000
+        var fakeVersion = 13
+        var fakeUid = 2000
         var permissionGranted = false
         var showRationale = false
         val requestedPermissionCodes = mutableListOf<Int>()
@@ -299,8 +299,8 @@ class RedEyeAndroidTest {
 
         override fun pingBinder(): Boolean = binderAlive
         override fun isPreV11(): Boolean = preV11
-        override fun getVersion(): Int = version
-        override fun getUid(): Int = uid
+        override fun getVersion(): Int = fakeVersion
+        override fun getUid(): Int = fakeUid
         override fun checkSelfPermission(): Int =
             if (permissionGranted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
         override fun shouldShowRequestPermissionRationale(): Boolean = showRationale
