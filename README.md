@@ -25,6 +25,7 @@ Grab the ready-to-run package for your platform from [**GitHub Releases**](https
 | **Windows 10 / 11** (`x64` & `arm64`) | `RedEye-Windows-x64.exe` / `arm64.exe` | Native `powrprof.dll` (`LIDACTION`, `STANDBYIDLE`, `HIBERNATEIDLE` AC/DC → `0`, restored on off; automatic UAC fallback if restricted) + `SetThreadExecutionState` |
 | **Linux** (Ubuntu / Debian) | `RedEye-Linux-x86_64.deb` / `arm64.deb` | `systemctl mask/unmask sleep.target suspend.target hibernate.target hybrid-sleep.target` + `systemd-inhibit` lid lock |
 | **Linux** (Fedora / Arch / other) | `RedEye-Linux-x86_64.tar.gz` / `arm64.tar.gz` | Same `systemd` backend; run `./install.sh` inside the extracted folder |
+| **Android 7.0+** (Universal) | `RedEye-Android.apk` | Quick Settings `TileService` switch + Foreground Service (`SCREEN_BRIGHT_WAKE_LOCK` + `PARTIAL_WAKE_LOCK`) |
 
 ---
 
@@ -62,6 +63,12 @@ Grab the ready-to-run package for your platform from [**GitHub Releases**](https
 - Click **Enable Sleep Control** once (uses Polkit `pkexec` to install `/etc/sudoers.d/redeye-disablesleep`).
 - **Top-bar note:** Ubuntu includes AppIndicator support out of the box; vanilla GNOME desktops (Fedora/Debian/Arch) need the *AppIndicator and KStatusNotifierItem Support* extension. Left-clicking opens the tray menu; middle-clicking toggles sleep directly.
 
+### Android
+- Download and install `RedEye-Android.apk` (allow installing unknown apps from your browser/files app if prompted).
+- **Quick Settings Switch (Command Center):** Open **RedEye** and tap **Add Quick Settings Switch** (Android 13+ pops up the native 1-tap system prompt), or pull down Quick Settings → tap the **Edit (pencil)** icon → drag **RedEye** into your active switches.
+- Tap the Quick Settings mug switch anytime to toggle **Staying Awake** / **Sleep Enabled** (long-press the switch to open the dashboard).
+- For multi-hour sessions on Samsung/Xiaomi/Android 14+, tap **Allow unrestricted battery** at the bottom of the app so the OS does not kill the background wake lock.
+
 ---
 
 ## Build from Source
@@ -75,6 +82,9 @@ pwsh -File windows/build.ps1 -Runtime win-x64
 
 # Linux (requires gcc, libgtk-3-dev, libayatana-appindicator3-dev)
 ./linux/build.sh
+
+# Android (requires JDK 17, Gradle 8.10+, Android SDK platform 35)
+./android/build.sh
 ```
 
 ## License

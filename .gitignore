@@ -6,7 +6,12 @@ build/
 *.deb
 *.tar.gz
 *.exe
+*.apk
 windows/bin/
 windows/obj/
 linux/build/
 macos/build/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties

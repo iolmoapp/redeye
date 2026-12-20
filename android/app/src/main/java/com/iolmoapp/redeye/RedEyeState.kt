@@ -1,0 +1,74 @@
+package com.iolmoapp.redeye
+
+import android.content.ComponentName
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.service.quicksettings.TileService
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
+
+object RedEyeState {
+    private const val PREFS_NAME = "redeye_prefs"
+    private const val KEY_TILE_ADDED = "tile_added"
+
+    private val awakeFlag = AtomicBoolean(false)
+    private val listeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    val isAwake: Boolean
+        get() = awakeFlag.get()
+
+    fun setAwake(context: Context, awake: Boolean) {
+        val changed = awakeFlag.getAndSet(awake) != awake
+        if (changed) {
+            val notify = {
+                for (listener in listeners) {
+                    listener(awake)
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                notify()
+            } else {
+                mainHandler.post(notify)
+            }
+        }
+        requestTileSync(context)
+    }
+
+    fun addListener(listener: (Boolean) -> Unit) {
+        listeners.add(listener)
+    }
+
+    fun removeListener(listener: (Boolean) -> Unit) {
+        listeners.remove(listener)
+    }
+
+    fun isTileAdded(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_TILE_ADDED, false)
+
+    fun setTileAdded(context: Context, added: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_TILE_ADDED, added)
+            .apply()
+    }
+
+    fun requestTileSync(context: Context) {
+        runCatching {
+            val appCtx = context.applicationContext
+            TileService.requestListeningState(
+                appCtx,
+                ComponentName(appCtx, RedEyeTileService::class.java)
+            )
+        }
+    }
+
+    internal fun resetForTest() {
+        awakeFlag.set(false)
+        listeners.clear()
+    }
+}

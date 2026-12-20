@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_bg">#1B1E25</color>
+    <color name="bg_top">#1C1D24</color>
+    <color name="bg_bottom">#111216</color>
+    <color name="amber_light">#FFAB2E</color>
+    <color name="amber_deep">#F56B0F</color>
+    <color name="track_off">#2B2E38</color>
+    <color name="text_primary">#FFFFFFFF</color>
+    <color name="text_muted">#8CFFFFFF</color>
+    <color name="text_subtle">#59FFFFFF</color>
+</resources>
