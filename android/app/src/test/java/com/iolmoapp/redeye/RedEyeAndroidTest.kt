@@ -69,7 +69,7 @@ class RedEyeAndroidTest {
         assertNotNull("Expected PARTIAL_WAKE_LOCK to be created", wakeLock)
         assertTrue("Expected WakeLock to be held", wakeLock!!.isHeld)
         assertEquals("Expected kernel-only CPU wake lock tag", "RedEye:CpuAwake", shadowOf(wakeLock).tag)
-        assertEquals("Expected single acquire call", 1, shadowOf(wakeLock).acquireCount)
+        assertEquals("Expected single wake lock acquire", 1, shadowOf(wakeLock).timesHeld)
 
         val shadowService = shadowOf(controller.get())
         val notification = shadowService.lastForegroundNotification
