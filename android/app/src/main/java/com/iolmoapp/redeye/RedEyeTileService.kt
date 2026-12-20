@@ -22,12 +22,14 @@ open class RedEyeTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
+        ShizukuController.init(this)
         RedEyeState.setTileAdded(this, true)
         syncTile()
     }
 
     override fun onClick() {
         super.onClick()
+        ShizukuController.init(this)
         if (RedEyeState.isAwake) {
             RedEyeService.stop(this)
             syncTile(awake = false)

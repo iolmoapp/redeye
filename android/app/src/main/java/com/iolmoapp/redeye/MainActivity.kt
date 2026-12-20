@@ -29,7 +29,6 @@ import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -43,34 +42,57 @@ class MainActivity : Activity() {
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
     internal lateinit var toggleSwitch: RedEyeSwitchView
+    internal lateinit var shizukuButton: TextView
+    internal lateinit var shizukuStatusText: TextView
     private lateinit var tileButton: TextView
     private lateinit var tileStatusText: TextView
     private lateinit var batteryLink: TextView
+
+    private var autoRequestedShizuku = false
+    private var autoWhitelistedShizuku = false
 
     private val density: Float
         get() = resources.displayMetrics.density
 
     private val stateListener: (Boolean) -> Unit = { awake ->
         applyAwakeUi(awake, animate = true)
+        refreshShizukuUi()
+    }
+
+    private val shizukuDozeListener: (Boolean) -> Unit = {
+        refreshShizukuUi()
+        refreshTileAndBatteryHints()
+    }
+
+    private val shizukuStatusListener: () -> Unit = {
+        refreshShizukuUi()
+        refreshTileAndBatteryHints()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ShizukuController.init(this)
         setContentView(buildContentView())
         configureSystemBars()
         applyAwakeUi(RedEyeState.isAwake, animate = false)
+        refreshShizukuUi()
         refreshTileAndBatteryHints()
     }
 
     override fun onStart() {
         super.onStart()
         RedEyeState.addListener(stateListener)
+        RedEyeState.addShizukuListener(shizukuDozeListener)
+        ShizukuController.addStatusListener(shizukuStatusListener)
         applyAwakeUi(RedEyeState.isAwake, animate = false)
+        refreshShizukuUi()
         refreshTileAndBatteryHints()
     }
 
     override fun onStop() {
         RedEyeState.removeListener(stateListener)
+        RedEyeState.removeShizukuListener(shizukuDozeListener)
+        ShizukuController.removeStatusListener(shizukuStatusListener)
         super.onStop()
     }
 
@@ -210,6 +232,39 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(dp(112), dp(56)).apply { topMargin = dp(26) }
         )
 
+        // Shizuku ADB permission / status control
+        shizukuButton = TextView(this).apply {
+            setTextColor(Color.rgb(255, 196, 102))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            background = createPillBackground(highlight = true)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { handleShizukuButtonClick() }
+        }
+        centerCol.addView(
+            shizukuButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(28) }
+        )
+
+        shizukuStatusText = TextView(this).apply {
+            setTextColor(Color.argb(140, 255, 255, 255))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            gravity = Gravity.CENTER
+        }
+        centerCol.addView(
+            shizukuStatusText,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        )
+
         // Quick Settings Tile 1-tap setup button (hides once added)
         tileButton = TextView(this).apply {
             text = getString(R.string.add_tile_button)
@@ -218,12 +273,7 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
             setPadding(dp(18), dp(11), dp(18), dp(11))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(22).toFloat()
-                setColor(Color.argb(28, 255, 171, 46))
-                setStroke(dp(1), Color.argb(115, 255, 171, 46))
-            }
+            background = createPillBackground(highlight = true)
             isClickable = true
             isFocusable = true
             setOnClickListener { requestAddQuickSettingsTile() }
@@ -233,7 +283,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(34) }
+            ).apply { topMargin = dp(14) }
         )
 
         tileStatusText = TextView(this).apply {
@@ -246,7 +296,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(14) }
+            ).apply { topMargin = dp(10) }
         )
 
         content.addView(
@@ -281,15 +331,22 @@ class MainActivity : Activity() {
         return root
     }
 
+    private fun createPillBackground(highlight: Boolean): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(22).toFloat()
+            if (highlight) {
+                setColor(Color.argb(28, 255, 171, 46))
+                setStroke(dp(1), Color.argb(115, 255, 171, 46))
+            } else {
+                setColor(Color.argb(16, 255, 255, 255))
+                setStroke(dp(1), Color.argb(46, 255, 255, 255))
+            }
+        }
+
     private fun applyAwakeUi(awake: Boolean, animate: Boolean) {
         toggleSwitch.setChecked(awake, animate)
         ambientBg.setAwake(awake, animate)
-
-        if (awake) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
 
         val amber = Color.rgb(255, 171, 46)
         statusLabel.text = getString(if (awake) R.string.status_awake else R.string.status_sleep)
@@ -318,6 +375,114 @@ class MainActivity : Activity() {
         mugFrame.contentDescription = getString(
             if (awake) R.string.a11y_disable_awake else R.string.a11y_enable_awake
         )
+    }
+
+    private fun refreshShizukuUi() {
+        val status = ShizukuController.getStatus(this)
+        val amber = Color.rgb(255, 196, 102)
+        val muted = Color.argb(140, 255, 255, 255)
+
+        when (status) {
+            ShizukuStatus.GRANTED -> {
+                shizukuButton.visibility = View.GONE
+                val rootMode = ShizukuController.isRootMode()
+                val dozeOff = RedEyeState.isShizukuDozeDisabled
+                shizukuStatusText.text = getString(
+                    when {
+                        dozeOff && rootMode -> R.string.shizuku_status_root_active
+                        dozeOff -> R.string.shizuku_status_adb_active
+                        rootMode -> R.string.shizuku_status_root_ready
+                        else -> R.string.shizuku_status_adb_ready
+                    }
+                )
+                shizukuStatusText.setTextColor(if (dozeOff) amber else muted)
+                shizukuStatusText.visibility = View.VISIBLE
+
+                if (!autoWhitelistedShizuku) {
+                    val pm = getSystemService(PowerManager::class.java)
+                    if (pm?.isIgnoringBatteryOptimizations(packageName) != true) {
+                        autoWhitelistedShizuku = true
+                        ShizukuController.ensureWhitelisted(this)
+                    }
+                }
+            }
+
+            ShizukuStatus.PERMISSION_REQUIRED -> {
+                if (!autoRequestedShizuku) {
+                    autoRequestedShizuku = true
+                    ShizukuController.requestPermission(this)
+                }
+                shizukuButton.text = getString(R.string.shizuku_grant_button)
+                shizukuButton.setTextColor(amber)
+                shizukuButton.background = createPillBackground(highlight = true)
+                shizukuButton.visibility = View.VISIBLE
+                shizukuStatusText.text = getString(R.string.shizuku_hint_permission)
+                shizukuStatusText.setTextColor(muted)
+                shizukuStatusText.visibility = View.VISIBLE
+            }
+
+            ShizukuStatus.PERMISSION_DENIED -> {
+                shizukuButton.text = getString(R.string.shizuku_open_permissions_button)
+                shizukuButton.setTextColor(amber)
+                shizukuButton.background = createPillBackground(highlight = true)
+                shizukuButton.visibility = View.VISIBLE
+                shizukuStatusText.text = getString(R.string.shizuku_hint_denied)
+                shizukuStatusText.setTextColor(muted)
+                shizukuStatusText.visibility = View.VISIBLE
+            }
+
+            ShizukuStatus.NOT_RUNNING -> {
+                shizukuButton.text = getString(R.string.shizuku_start_button)
+                shizukuButton.setTextColor(amber)
+                shizukuButton.background = createPillBackground(highlight = true)
+                shizukuButton.visibility = View.VISIBLE
+                shizukuStatusText.text = getString(R.string.shizuku_hint_not_running)
+                shizukuStatusText.setTextColor(muted)
+                shizukuStatusText.visibility = View.VISIBLE
+            }
+
+            ShizukuStatus.NOT_INSTALLED -> {
+                shizukuButton.text = getString(R.string.shizuku_install_button)
+                shizukuButton.setTextColor(Color.argb(190, 255, 255, 255))
+                shizukuButton.background = createPillBackground(highlight = false)
+                shizukuButton.visibility = View.VISIBLE
+                shizukuStatusText.visibility = View.GONE
+            }
+
+            ShizukuStatus.UNSUPPORTED_VERSION -> {
+                shizukuButton.visibility = View.GONE
+                shizukuStatusText.text = getString(R.string.shizuku_hint_unsupported)
+                shizukuStatusText.setTextColor(muted)
+                shizukuStatusText.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun handleShizukuButtonClick() {
+        when (ShizukuController.getStatus(this)) {
+            ShizukuStatus.PERMISSION_REQUIRED -> {
+                ShizukuController.requestPermission(this)
+            }
+            ShizukuStatus.PERMISSION_DENIED,
+            ShizukuStatus.NOT_RUNNING -> {
+                val launch = packageManager.getLaunchIntentForPackage(ShizukuController.SHIZUKU_PACKAGE)
+                if (launch != null) {
+                    runCatching { startActivity(launch) }
+                } else {
+                    openShizukuDownloadPage()
+                }
+            }
+            ShizukuStatus.NOT_INSTALLED -> {
+                openShizukuDownloadPage()
+            }
+            else -> Unit
+        }
+    }
+
+    private fun openShizukuDownloadPage() {
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ShizukuController.SHIZUKU_DOWNLOAD_URL)))
+        }
     }
 
     private fun refreshTileAndBatteryHints() {

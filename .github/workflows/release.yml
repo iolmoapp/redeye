@@ -138,6 +138,8 @@ jobs:
           echo "$MANIFEST" | grep -q "android.service.quicksettings.action.QS_TILE"
           echo "$MANIFEST" | grep -q "android.permission.BIND_QUICK_SETTINGS_TILE"
           echo "$MANIFEST" | grep -q "com.iolmoapp.redeye.RedEyeService"
+          echo "$MANIFEST" | grep -q "rikka.shizuku.ShizukuProvider"
+          echo "$MANIFEST" | grep -q "moe.shizuku.manager.permission.API_V23"
       - uses: actions/upload-artifact@v7
         with:
           name: redeye-android
@@ -170,10 +172,11 @@ jobs:
 
           Keep your Mac, Windows PC, Linux laptop, or Android device awake from a single click in your top bar, pull-down Quick Settings, or minimal toggle dashboard.
 
-          ### What's New in v1.0.3
-          - **Android app (`RedEye-Android.apk`):** Native Kotlin app for Android 7.0–15 (API 24–35) with a Quick Settings pull-down switch (`TileService` with filled/outline mug states and 1-tap **Add Quick Settings Switch** on Android 13+), dark-amber mug dashboard, and a `specialUse` Foreground Service holding `SCREEN_BRIGHT_WAKE_LOCK` + `PARTIAL_WAKE_LOCK` (with Android 14/15 trampoline fallback and silent **Turn Off** notification).
-          - **Android CI verification:** Automated Robolectric unit tests (service WakeLocks, Quick Settings tile toggle, Android 14/15 trampoline fallback, dashboard switch) plus `apksigner` + `aapt2` manifest checks in GitHub Actions.
-          - **Desktop platforms unchanged:** macOS, Windows, and Linux remain identical to `v1.0.2`.
+          ### What's New in v1.0.4
+          - **Android Shizuku ADB integration (`RedEye-Android.apk`):** Requests Shizuku permission on launch to run a scoped ADB/root `UserService` (`dumpsys deviceidle disable` while staying awake, cleanly restored via `dumpsys deviceidle enable` on turn-off, plus automatic Doze whitelist and background appops exemption). Falls back cleanly to a `PARTIAL_WAKE_LOCK` foreground service when Shizuku is not active.
+          - **Kernel-only standby parity on Android:** Removed `SCREEN_BRIGHT_WAKE_LOCK` and `FLAG_KEEP_SCREEN_ON` so the display enters standby normally while the Linux kernel stays awake — matching macOS, Windows, and Linux RedEye.
+          - **Android CI verification:** Automated Robolectric unit tests (kernel-only `PARTIAL_WAKE_LOCK`, Shizuku permission request & ADB Doze disable/enable lifecycle, cold binder arrival, Quick Settings tile toggle, Android 14/15 trampoline fallback) plus `apksigner` + `aapt2` manifest checks for `ShizukuProvider`.
+          - **Desktop platforms unchanged:** macOS, Windows, and Linux remain identical to `v1.0.3`.
 
           ### Downloads
           - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)
@@ -187,7 +190,7 @@ jobs:
           - **macOS:** Builds are ad-hoc signed; on first launch use right-click → **Open** (or `xattr -dr com.apple.quarantine /Applications/RedEye.app`), then click **Enable Sleep Control** once.
           - **Windows:** Unsigned `.exe` may show a SmartScreen warning (click **More info → Run anyway**). Restores original AC/DC lid-close and sleep settings automatically when toggled off.
           - **Linux:** On vanilla GNOME (Fedora/Debian/Arch), install the *AppIndicator and KStatusNotifierItem Support* extension to show the top-bar icon; middle-click the tray icon for 1-click toggle or left-click for the menu.
-          - **Android:** Sideload `RedEye-Android.apk`, open **RedEye**, and tap **Add Quick Settings Switch** (Android 13+) — or pull down Quick Settings → Edit → drag **RedEye** into your active switches.
+          - **Android:** Sideload `RedEye-Android.apk`, grant **Shizuku** ADB access when prompted (recommended for disabling Doze in standby), and tap **Add Quick Settings Switch** (Android 13+) — or pull down Quick Settings → Edit → drag **RedEye** into your active switches.
           EOF
           )
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then

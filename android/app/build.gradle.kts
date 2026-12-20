@@ -7,7 +7,7 @@ val appVersionName = System.getenv("REDEYE_VERSION")
     ?.trim()
     ?.removePrefix("v")
     ?.takeIf { it.isNotEmpty() }
-    ?: "1.0.2"
+    ?: "1.0.4"
 
 val appVersionCode = appVersionName
     .split(".")
@@ -62,6 +62,11 @@ android {
         }
     }
 
+    buildFeatures {
+        aidl = true
+        buildConfig = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -83,6 +88,9 @@ android {
 }
 
 dependencies {
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
 }

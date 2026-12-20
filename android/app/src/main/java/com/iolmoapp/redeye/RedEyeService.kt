@@ -15,18 +15,33 @@ import android.os.PowerManager
 
 class RedEyeService : Service() {
 
-    private var screenWakeLock: PowerManager.WakeLock? = null
     private var cpuWakeLock: PowerManager.WakeLock? = null
+    private var cleanedUp: Boolean = false
+
+    private val shizukuDozeListener: (Boolean) -> Unit = {
+        if (RedEyeState.isAwake) {
+            runCatching {
+                getSystemService(NotificationManager::class.java)
+                    ?.notify(NOTIFICATION_ID, buildNotification())
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        ShizukuController.init(this)
+        RedEyeState.addShizukuListener(shizukuDozeListener)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            releaseWakeLocks()
-            RedEyeState.setAwake(this, false)
+            cleanupAwakeState()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
 
+        cleanedUp = false
         ensureNotificationChannel()
         val notification = buildNotification()
 
@@ -40,34 +55,31 @@ class RedEyeService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        acquireWakeLocks()
+        acquireCpuWakeLock()
         RedEyeState.setAwake(this, true)
+        ShizukuController.applyAwake(this, true)
         return START_STICKY
     }
 
     override fun onDestroy() {
-        releaseWakeLocks()
-        RedEyeState.setAwake(this, false)
+        RedEyeState.removeShizukuListener(shizukuDozeListener)
+        cleanupAwakeState()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    @Suppress("DEPRECATION")
-    private fun acquireWakeLocks() {
-        val powerManager = getSystemService(PowerManager::class.java) ?: return
+    private fun cleanupAwakeState() {
+        if (cleanedUp) return
+        cleanedUp = true
+        releaseCpuWakeLock()
+        RedEyeState.setAwake(this, false)
+        ShizukuController.applyAwake(this, false)
+    }
 
-        if (screenWakeLock == null) {
-            screenWakeLock = powerManager.newWakeLock(
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
-                "RedEye:ScreenAwake"
-            ).apply {
-                setReferenceCounted(false)
-            }
-        }
-        if (screenWakeLock?.isHeld == false) {
-            screenWakeLock?.acquire()
-        }
+    // Kernel-only PARTIAL_WAKE_LOCK lets display enter standby while keeping CPU/kernel awake.
+    private fun acquireCpuWakeLock() {
+        val powerManager = getSystemService(PowerManager::class.java) ?: return
 
         if (cpuWakeLock == null) {
             cpuWakeLock = powerManager.newWakeLock(
@@ -82,12 +94,7 @@ class RedEyeService : Service() {
         }
     }
 
-    private fun releaseWakeLocks() {
-        screenWakeLock?.let { wl ->
-            runCatching { if (wl.isHeld) wl.release() }
-        }
-        screenWakeLock = null
-
+    private fun releaseCpuWakeLock() {
         cpuWakeLock?.let { wl ->
             runCatching { if (wl.isHeld) wl.release() }
         }
@@ -145,10 +152,16 @@ class RedEyeService : Service() {
             Notification.Builder(this).setPriority(Notification.PRIORITY_LOW)
         }
 
+        val textRes = if (RedEyeState.isShizukuDozeDisabled) {
+            R.string.notification_text_shizuku
+        } else {
+            R.string.notification_text
+        }
+
         return builder
             .setSmallIcon(R.drawable.ic_tile_awake)
             .setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.notification_text))
+            .setContentText(getString(textRes))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
@@ -165,6 +178,7 @@ class RedEyeService : Service() {
 
         fun start(context: Context) {
             val appCtx = context.applicationContext
+            ShizukuController.init(appCtx)
             val intent = Intent(appCtx, RedEyeService::class.java).apply {
                 action = ACTION_START
             }
@@ -180,6 +194,7 @@ class RedEyeService : Service() {
             val stopped = appCtx.stopService(Intent(appCtx, RedEyeService::class.java))
             if (!stopped) {
                 RedEyeState.setAwake(appCtx, false)
+                ShizukuController.applyAwake(appCtx, false)
             }
         }
 

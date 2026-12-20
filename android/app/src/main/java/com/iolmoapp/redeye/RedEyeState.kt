@@ -13,27 +13,39 @@ object RedEyeState {
     private const val KEY_TILE_ADDED = "tile_added"
 
     private val awakeFlag = AtomicBoolean(false)
+    private val shizukuDozeDisabledFlag = AtomicBoolean(false)
     private val listeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
+    private val shizukuListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     val isAwake: Boolean
         get() = awakeFlag.get()
 
+    val isShizukuDozeDisabled: Boolean
+        get() = shizukuDozeDisabledFlag.get()
+
     fun setAwake(context: Context, awake: Boolean) {
         val changed = awakeFlag.getAndSet(awake) != awake
         if (changed) {
-            val notify = {
+            dispatchOnMain {
                 for (listener in listeners) {
                     listener(awake)
                 }
             }
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                notify()
-            } else {
-                mainHandler.post(notify)
-            }
         }
         requestTileSync(context)
+    }
+
+    fun setShizukuDozeDisabled(context: Context, disabled: Boolean) {
+        val changed = shizukuDozeDisabledFlag.getAndSet(disabled) != disabled
+        if (changed) {
+            dispatchOnMain {
+                for (listener in shizukuListeners) {
+                    listener(disabled)
+                }
+            }
+            requestTileSync(context)
+        }
     }
 
     fun addListener(listener: (Boolean) -> Unit) {
@@ -42,6 +54,14 @@ object RedEyeState {
 
     fun removeListener(listener: (Boolean) -> Unit) {
         listeners.remove(listener)
+    }
+
+    fun addShizukuListener(listener: (Boolean) -> Unit) {
+        shizukuListeners.add(listener)
+    }
+
+    fun removeShizukuListener(listener: (Boolean) -> Unit) {
+        shizukuListeners.remove(listener)
     }
 
     fun isTileAdded(context: Context): Boolean =
@@ -67,8 +87,18 @@ object RedEyeState {
         }
     }
 
+    private fun dispatchOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     internal fun resetForTest() {
         awakeFlag.set(false)
+        shizukuDozeDisabledFlag.set(false)
         listeners.clear()
+        shizukuListeners.clear()
     }
 }

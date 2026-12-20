@@ -5,8 +5,8 @@
 <h1 align="center">RedEye</h1>
 
 <p align="center">
-  <strong>One-click hardware sleep lock for macOS, Windows &amp; Linux.</strong><br/>
-  Keep your laptop awake — even with the lid closed — right from your top bar or a clean single-switch dashboard.
+  <strong>One-click hardware sleep lock for macOS, Windows, Linux &amp; Android.</strong><br/>
+  Keep your system kernel awake — even with the lid closed or screen in standby — right from your top bar, Android Quick Settings (with Shizuku ADB support), or minimal toggle dashboard.
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@ Grab the ready-to-run package for your platform from [**GitHub Releases**](https
 | **Windows 10 / 11** (`x64` & `arm64`) | `RedEye-Windows-x64.exe` / `arm64.exe` | Native `powrprof.dll` (`LIDACTION`, `STANDBYIDLE`, `HIBERNATEIDLE` AC/DC → `0`, restored on off; automatic UAC fallback if restricted) + `SetThreadExecutionState` |
 | **Linux** (Ubuntu / Debian) | `RedEye-Linux-x86_64.deb` / `arm64.deb` | `systemctl mask/unmask sleep.target suspend.target hibernate.target hybrid-sleep.target` + `systemd-inhibit` lid lock |
 | **Linux** (Fedora / Arch / other) | `RedEye-Linux-x86_64.tar.gz` / `arm64.tar.gz` | Same `systemd` backend; run `./install.sh` inside the extracted folder |
-| **Android 7.0+** (Universal) | `RedEye-Android.apk` | Quick Settings `TileService` switch + Foreground Service (`SCREEN_BRIGHT_WAKE_LOCK` + `PARTIAL_WAKE_LOCK`) |
+| **Android 7.0+** (Universal) | `RedEye-Android.apk` | Quick Settings `TileService` switch + Foreground Service (`PARTIAL_WAKE_LOCK`) + **Shizuku ADB** `UserService` (`dumpsys deviceidle disable/enable` & automatic Doze whitelist) |
 
 ---
 
@@ -65,9 +65,11 @@ Grab the ready-to-run package for your platform from [**GitHub Releases**](https
 
 ### Android
 - Download and install `RedEye-Android.apk` (allow installing unknown apps from your browser/files app if prompted).
+- **Kernel-Only Standby Lock:** Just like desktop RedEye, Android lets your display turn off and lock normally while keeping the CPU/kernel awake in standby via `PARTIAL_WAKE_LOCK`.
+- **Shizuku ADB Integration (Recommended):** When [Shizuku](https://shizuku.rikka.app/download/) (or Sui) is running on your device, opening **RedEye** automatically requests Shizuku permission so it can run ADB-level sleep control (`dumpsys deviceidle disable` while ON, restored via `dumpsys deviceidle enable` when OFF, plus automatic Doze whitelist and background appops exemption). Without Shizuku, RedEye falls back cleanly to a standard `PARTIAL_WAKE_LOCK` foreground service.
 - **Quick Settings Switch (Command Center):** Open **RedEye** and tap **Add Quick Settings Switch** (Android 13+ pops up the native 1-tap system prompt), or pull down Quick Settings → tap the **Edit (pencil)** icon → drag **RedEye** into your active switches.
 - Tap the Quick Settings mug switch anytime to toggle **Staying Awake** / **Sleep Enabled** (long-press the switch to open the dashboard).
-- For multi-hour sessions on Samsung/Xiaomi/Android 14+, tap **Allow unrestricted battery** at the bottom of the app so the OS does not kill the background wake lock.
+- If you are not using Shizuku on Samsung/Xiaomi (HyperOS)/Android 14+, tap **Allow unrestricted battery** at the bottom of the app so the OS does not kill the background wake lock.
 
 ---
 
