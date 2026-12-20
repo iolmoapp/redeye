@@ -168,12 +168,12 @@ jobs:
           NOTES=$(cat <<'EOF'
           ## RedEye — One-Click System Sleep Lock
 
-          Keep your Mac, Windows PC, or Linux laptop awake — even with the lid closed — from a single click in your top bar or minimal toggle dashboard.
+          Keep your Mac, Windows PC, Linux laptop, or Android device awake from a single click in your top bar, pull-down Quick Settings, or minimal toggle dashboard.
 
-          ### What's New in v1.0.2
-          - **Windows Toggle Switch fix:** Replaced `<Border MouseLeftButtonUp>` with native WPF `<Button>` controls and restricted `DragMove()` to background clicks only — fixes clicking the Toggle Switch or Mug doing nothing because `DragMove()` previously swallowed `MouseLeftButtonUp`.
-          - **Windows native `powrprof.dll` backend:** Replaced `powercfg.exe` shell parsing with direct Win32 `powrprof.dll` (`PowerRead/WriteAC/DCValueIndex` + `PowerSetActiveScheme`), automatic UAC elevation fallback (`--apply-awake`/`--apply-normal`) if Windows denies non-admin power scheme writes, and graceful `SetThreadExecutionState` fallback if UAC is cancelled.
-          - **Windows CI verification:** Added automated `--check-toggle` (full ON → read → OFF round-trip + WPF click wiring) executed live on `windows-latest`.
+          ### What's New in v1.0.3
+          - **Android app (`RedEye-Android.apk`):** Native Kotlin app for Android 7.0–15 (API 24–35) with a Quick Settings pull-down switch (`TileService` with filled/outline mug states and 1-tap **Add Quick Settings Switch** on Android 13+), dark-amber mug dashboard, and a `specialUse` Foreground Service holding `SCREEN_BRIGHT_WAKE_LOCK` + `PARTIAL_WAKE_LOCK` (with Android 14/15 trampoline fallback and silent **Turn Off** notification).
+          - **Android CI verification:** Automated Robolectric unit tests (service WakeLocks, Quick Settings tile toggle, Android 14/15 trampoline fallback, dashboard switch) plus `apksigner` + `aapt2` manifest checks in GitHub Actions.
+          - **Desktop platforms unchanged:** macOS, Windows, and Linux remain identical to `v1.0.2`.
 
           ### Downloads
           - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)
