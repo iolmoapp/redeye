@@ -11,11 +11,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 object RedEyeState {
     private const val PREFS_NAME = "redeye_prefs"
     private const val KEY_TILE_ADDED = "tile_added"
+    private const val KEY_SCREEN_OFF_TILE_ADDED = "screen_off_tile_added"
 
     private val awakeFlag = AtomicBoolean(false)
     private val shizukuDozeDisabledFlag = AtomicBoolean(false)
+    private val displayBlankedFlag = AtomicBoolean(false)
     private val listeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
     private val shizukuListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
+    private val displayBlankListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     val isAwake: Boolean
@@ -23,6 +26,9 @@ object RedEyeState {
 
     val isShizukuDozeDisabled: Boolean
         get() = shizukuDozeDisabledFlag.get()
+
+    val isDisplayBlanked: Boolean
+        get() = displayBlankedFlag.get()
 
     fun setAwake(context: Context, awake: Boolean) {
         val changed = awakeFlag.getAndSet(awake) != awake
@@ -48,6 +54,18 @@ object RedEyeState {
         }
     }
 
+    fun setDisplayBlanked(context: Context, blanked: Boolean) {
+        val changed = displayBlankedFlag.getAndSet(blanked) != blanked
+        if (changed) {
+            dispatchOnMain {
+                for (listener in displayBlankListeners) {
+                    listener(blanked)
+                }
+            }
+            requestTileSync(context)
+        }
+    }
+
     fun addListener(listener: (Boolean) -> Unit) {
         listeners.add(listener)
     }
@@ -64,6 +82,14 @@ object RedEyeState {
         shizukuListeners.remove(listener)
     }
 
+    fun addDisplayBlankListener(listener: (Boolean) -> Unit) {
+        displayBlankListeners.add(listener)
+    }
+
+    fun removeDisplayBlankListener(listener: (Boolean) -> Unit) {
+        displayBlankListeners.remove(listener)
+    }
+
     fun isTileAdded(context: Context): Boolean =
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -77,12 +103,31 @@ object RedEyeState {
             .apply()
     }
 
+    fun isScreenOffTileAdded(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SCREEN_OFF_TILE_ADDED, false)
+
+    fun setScreenOffTileAdded(context: Context, added: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SCREEN_OFF_TILE_ADDED, added)
+            .apply()
+    }
+
     fun requestTileSync(context: Context) {
+        val appCtx = context.applicationContext
         runCatching {
-            val appCtx = context.applicationContext
             TileService.requestListeningState(
                 appCtx,
                 ComponentName(appCtx, RedEyeTileService::class.java)
+            )
+        }
+        runCatching {
+            TileService.requestListeningState(
+                appCtx,
+                ComponentName(appCtx, RedEyeScreenOffTileService::class.java)
             )
         }
     }
@@ -98,7 +143,9 @@ object RedEyeState {
     internal fun resetForTest() {
         awakeFlag.set(false)
         shizukuDozeDisabledFlag.set(false)
+        displayBlankedFlag.set(false)
         listeners.clear()
         shizukuListeners.clear()
+        displayBlankListeners.clear()
     }
 }

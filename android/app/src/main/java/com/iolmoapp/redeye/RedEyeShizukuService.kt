@@ -1,17 +1,51 @@
 package com.iolmoapp.redeye
 
 import android.content.Context
+import android.os.IBinder
 import android.os.Process
+import android.os.SystemClock
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
 /**
  * Privileged Shizuku UserService running under ADB (UID 2000) or Root (UID 0).
- * Disables Android Doze / Device Idle while RedEye is active and restores it on turn-off.
+ * - Disables Android Doze / Device Idle while RedEye is active and restores it on turn-off.
+ * - Controls physical display power mode (POWER_MODE_OFF / NORMAL) without sleeping Android.
+ * - Streams hardware Volume key events via `getevent` for 1-hand blank/wake without root.
+ * - Monitors client process death via IBinder.DeathRecipient to guarantee display/Doze recovery.
  */
 class RedEyeShizukuService : IRedEyeShizukuService.Stub {
+
+    private val clientLock = Any()
+    private val displayBlanked = AtomicBoolean(false)
+    private val dozeDisabledByUs = AtomicBoolean(false)
+
+    private var clientToken: IBinder? = null
+    private var clientCallback: IRedEyeShizukuCallback? = null
+
+    private val monitorLock = Any()
+    private var monitorThread: Thread? = null
+    private var monitorProcess: Process? = null
+    private val monitorRunning = AtomicBoolean(false)
+
+    private val clientDeathRecipient = IBinder.DeathRecipient {
+        // App process crashed or was killed by OEM battery manager (e.g. HyperOS):
+        // immediately restore display power and Doze before exiting.
+        stopVolumeKeyMonitorInternal()
+        if (displayBlanked.getAndSet(false)) {
+            runCatching {
+                DisplayPowerBridge.setDisplayPower(true)
+                nudgeBrightnessForWake()
+            }
+        }
+        if (dozeDisabledByUs.getAndSet(false)) {
+            runCatching { runCommand("dumpsys", "deviceidle", "enable") }
+        }
+        exitProcess(0)
+    }
 
     constructor() : super()
 
@@ -20,6 +54,17 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
     constructor(context: Context) : super()
 
     override fun destroy() {
+        stopVolumeKeyMonitorInternal()
+        unlinkClientLocked()
+        if (displayBlanked.getAndSet(false)) {
+            runCatching {
+                DisplayPowerBridge.setDisplayPower(true)
+                nudgeBrightnessForWake()
+            }
+        }
+        if (dozeDisabledByUs.getAndSet(false)) {
+            runCatching { runCommand("dumpsys", "deviceidle", "enable") }
+        }
         exitProcess(0)
     }
 
@@ -44,10 +89,13 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         sanitizePackageName(packageName)?.let { whitelistPackage(it) }
         val res = runCommand("dumpsys", "deviceidle", "disable")
         if (!res.ok || res.hasPermissionDenial) return false
-        return isDozeDisabled() || !res.output.contains("Unknown command", ignoreCase = true)
+        val disabled = isDozeDisabled() || !res.output.contains("Unknown command", ignoreCase = true)
+        if (disabled) dozeDisabledByUs.set(true)
+        return disabled
     }
 
     override fun enableDoze(): Boolean {
+        dozeDisabledByUs.set(false)
         val res = runCommand("dumpsys", "deviceidle", "enable")
         return res.ok && !res.hasPermissionDenial
     }
@@ -57,6 +105,161 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         if (!res.ok || res.hasPermissionDenial) return false
         val trimmed = res.output.trim()
         return trimmed == "0" || trimmed.equals("false", ignoreCase = true)
+    }
+
+    override fun isDisplayPowerSupported(): Boolean = DisplayPowerBridge.isSupported()
+
+    override fun setDisplayPower(on: Boolean): Boolean {
+        val ok = DisplayPowerBridge.setDisplayPower(on)
+        if (ok) {
+            displayBlanked.set(!on)
+            if (on) {
+                nudgeBrightnessForWake()
+            }
+        } else if (on) {
+            displayBlanked.set(false)
+        }
+        return ok
+    }
+
+    override fun notifySystemSleepReset() {
+        displayBlanked.set(false)
+    }
+
+    override fun collapseStatusBar(): Boolean {
+        val res = runCommand("cmd", "statusbar", "collapse")
+        return res.ok && !res.hasPermissionDenial
+    }
+
+    override fun registerClient(token: IBinder?, callback: IRedEyeShizukuCallback?) {
+        synchronized(clientLock) {
+            if (clientToken === token && clientCallback === callback) return
+            unlinkClientInternal()
+            clientToken = token
+            clientCallback = callback
+            if (token != null) {
+                runCatching { token.linkToDeath(clientDeathRecipient, 0) }
+            }
+        }
+    }
+
+    override fun unregisterClient() {
+        unlinkClientLocked()
+    }
+
+    override fun startVolumeKeyMonitor(): Boolean {
+        synchronized(monitorLock) {
+            if (monitorRunning.get() && monitorThread?.isAlive == true) return true
+            monitorRunning.set(true)
+            val thread = Thread({ runVolumeKeyMonitorLoop() }, "redeye-getevent").apply {
+                isDaemon = true
+            }
+            monitorThread = thread
+            thread.start()
+            return true
+        }
+    }
+
+    override fun stopVolumeKeyMonitor() {
+        stopVolumeKeyMonitorInternal()
+    }
+
+    private fun runVolumeKeyMonitorLoop() {
+        val detector = VolumeChordDetector()
+        var proc: Process? = null
+        try {
+            proc = ProcessBuilder("getevent")
+                .redirectErrorStream(true)
+                .start()
+            synchronized(monitorLock) {
+                if (!monitorRunning.get()) {
+                    proc.destroyForcibly()
+                    return
+                }
+                monitorProcess = proc
+            }
+
+            BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                while (monitorRunning.get() && !Thread.currentThread().isInterrupted) {
+                    val line = reader.readLine() ?: break
+                    val action = detector.onGetEventLine(
+                        line = line,
+                        nowMs = SystemClock.elapsedRealtime(),
+                        isDisplayBlanked = displayBlanked.get()
+                    )
+                    when (action) {
+                        VolumeKeyAction.WAKE_DISPLAY -> {
+                            // Restore panel immediately inside Shizuku UID 2000 so wake never waits on app IPC.
+                            setDisplayPower(true)
+                            dispatchCallback { it.onVolumeWakeRequest() }
+                        }
+                        VolumeKeyAction.BLANK_DISPLAY -> {
+                            dispatchCallback { it.onVolumeChordBlankRequest() }
+                        }
+                        VolumeKeyAction.NONE -> Unit
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Best-effort: device may restrict /dev/input under SELinux; UI/notification triggers still work.
+        } finally {
+            runCatching { proc?.destroyForcibly() }
+            synchronized(monitorLock) {
+                if (monitorProcess === proc) {
+                    monitorProcess = null
+                }
+                monitorRunning.set(false)
+            }
+        }
+    }
+
+    private fun stopVolumeKeyMonitorInternal() {
+        val proc: Process?
+        val thread: Thread?
+        synchronized(monitorLock) {
+            monitorRunning.set(false)
+            proc = monitorProcess
+            monitorProcess = null
+            thread = monitorThread
+            monitorThread = null
+        }
+        runCatching { proc?.destroyForcibly() }
+        runCatching { thread?.interrupt() }
+    }
+
+    private fun dispatchCallback(call: (IRedEyeShizukuCallback) -> Unit) {
+        val cb = synchronized(clientLock) { clientCallback } ?: return
+        runCatching { call(cb) }
+    }
+
+    private fun unlinkClientLocked() {
+        synchronized(clientLock) {
+            unlinkClientInternal()
+        }
+    }
+
+    private fun unlinkClientInternal() {
+        clientToken?.let { token ->
+            runCatching { token.unlinkToDeath(clientDeathRecipient, 0) }
+        }
+        clientToken = null
+        clientCallback = null
+    }
+
+    // Android 15/16 OEM displays (HyperOS/ColorOS) can leave backlight at 0 after POWER_MODE_NORMAL
+    // until a brightness recalculation triggers; shift by +/-1 and restore original value immediately.
+    private fun nudgeBrightnessForWake() {
+        runCatching {
+            val current = runCommand("settings", "get", "system", "screen_brightness")
+                .output
+                .trim()
+                .toIntOrNull()
+                ?: return
+            if (current < 0) return
+            val nudged = if (current > 1) current - 1 else current + 1
+            runCommand("settings", "put", "system", "screen_brightness", nudged.toString())
+            runCommand("settings", "put", "system", "screen_brightness", current.toString())
+        }
     }
 
     internal data class CommandResult(val exitCode: Int, val output: String) {

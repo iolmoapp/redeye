@@ -3,6 +3,8 @@ package com.iolmoapp.redeye
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.IBinder
+import android.os.Looper
 import android.service.quicksettings.Tile
 import android.view.View
 import android.view.WindowManager
@@ -37,6 +39,7 @@ class RedEyeAndroidTest {
         app = RuntimeEnvironment.getApplication()
         RedEyeState.resetForTest()
         RedEyeState.setTileAdded(app, false)
+        RedEyeState.setScreenOffTileAdded(app, false)
         ShadowPowerManager.reset()
         fakeService = FakeRemoteShizukuService()
         fakeBackend = FakeShizukuBackend(fakeService)
@@ -62,7 +65,10 @@ class RedEyeAndroidTest {
 
         assertTrue("Expected awake state after service start", RedEyeState.isAwake)
         assertTrue("Expected Shizuku Doze disable active", RedEyeState.isShizukuDozeDisabled)
+        assertFalse("Normal start should not blank display", RedEyeState.isDisplayBlanked)
         assertEquals(listOf(app.packageName), fakeService.disableDozeCalls)
+        assertEquals(1, fakeService.startVolumeMonitorCalls)
+        assertNotNull("Expected client token registered for DeathRecipient", fakeService.registeredToken)
         assertEquals(0, fakeService.enableDozeCalls)
 
         val wakeLock = ShadowPowerManager.getLatestWakeLock()
@@ -74,7 +80,7 @@ class RedEyeAndroidTest {
         val shadowService = shadowOf(controller.get())
         val notification = shadowService.lastForegroundNotification
         assertNotNull("Expected foreground notification", notification)
-        assertTrue("Expected Turn Off action on notification", (notification.actions?.size ?: 0) >= 1)
+        assertTrue("Expected Screen Off + Turn Off actions on notification", (notification.actions?.size ?: 0) >= 2)
 
         val stopIntent = Intent(app, RedEyeService::class.java).apply {
             action = RedEyeService.ACTION_STOP
@@ -84,7 +90,9 @@ class RedEyeAndroidTest {
         assertFalse("Expected sleep enabled after ACTION_STOP", RedEyeState.isAwake)
         assertFalse("Expected Shizuku Doze restored after ACTION_STOP", RedEyeState.isShizukuDozeDisabled)
         assertFalse("Expected WakeLock to be released", wakeLock.isHeld)
+        assertEquals(1, fakeService.stopVolumeMonitorCalls)
         assertEquals(1, fakeService.enableDozeCalls)
+        assertEquals(1, fakeService.unregisterClientCalls)
         assertEquals(1, fakeBackend.unbindCount)
     }
 
@@ -111,6 +119,153 @@ class RedEyeAndroidTest {
         controller.destroy()
         assertFalse(RedEyeState.isAwake)
         assertFalse(wakeLock.isHeld)
+    }
+
+    @Test
+    fun serviceBlanksHardwareDisplayAndWakesViaVolumeCallbackOrStop() {
+        fakeBackend.binderAlive = true
+        fakeBackend.permissionGranted = true
+
+        val blankIntent = Intent(app, RedEyeService::class.java).apply {
+            action = RedEyeService.ACTION_BLANK_SCREEN
+            putExtra(RedEyeService.EXTRA_COLLAPSE_SHADE, true)
+            putExtra(RedEyeService.EXTRA_DELAY_MS, 0L)
+        }
+        val controller = Robolectric.buildService(RedEyeService::class.java, blankIntent)
+            .create()
+            .startCommand(0, 1)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(RedEyeState.isAwake)
+        assertTrue("Expected display blanked state", RedEyeState.isDisplayBlanked)
+        assertEquals(1, fakeService.collapseStatusBarCalls)
+        assertEquals(listOf(false), fakeService.displayPowerCalls)
+
+        val screenWakeLock = ShadowPowerManager.getLatestWakeLock()
+        assertNotNull(screenWakeLock)
+        assertEquals("RedEye:ScreenOffAwake", shadowOf(screenWakeLock!!).tag)
+        assertTrue("Expected screen wake lock held while display blanked", screenWakeLock.isHeld)
+
+        // Simulate hardware volume wake callback from Shizuku UserService
+        fakeService.registeredCallback?.onVolumeWakeRequest()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse("Expected display awake after volume wake", RedEyeState.isDisplayBlanked)
+        assertFalse("Expected screen wake lock released after wake", screenWakeLock.isHeld)
+        assertTrue("Kernel stay-awake should remain ON after waking screen", RedEyeState.isAwake)
+
+        // Simulate Vol Up + Vol Down chord blank request
+        fakeService.registeredCallback?.onVolumeChordBlankRequest()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("Expected display blanked after volume chord", RedEyeState.isDisplayBlanked)
+        assertEquals(listOf(false, false), fakeService.displayPowerCalls)
+
+        // Turning RedEye OFF restores hardware display power before stopping
+        controller.get().onStartCommand(
+            Intent(app, RedEyeService::class.java).apply { action = RedEyeService.ACTION_STOP },
+            0,
+            2
+        )
+        assertFalse(RedEyeState.isDisplayBlanked)
+        assertFalse(RedEyeState.isAwake)
+        assertEquals(listOf(false, false, true), fakeService.displayPowerCalls)
+    }
+
+    @Test
+    fun systemPowerSleepResetsBlankedStateAndRestoresPanelOnScreenOn() {
+        fakeBackend.binderAlive = true
+        fakeBackend.permissionGranted = true
+
+        val blankIntent = Intent(app, RedEyeService::class.java).apply {
+            action = RedEyeService.ACTION_BLANK_SCREEN
+            putExtra(RedEyeService.EXTRA_DELAY_MS, 0L)
+        }
+        val controller = Robolectric.buildService(RedEyeService::class.java, blankIntent)
+            .create()
+            .startCommand(0, 1)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(RedEyeState.isDisplayBlanked)
+        val screenWakeLock = ShadowPowerManager.getLatestWakeLock()!!
+        assertTrue(screenWakeLock.isHeld)
+
+        // User presses physical Power button -> HyperOS broadcasts ACTION_SCREEN_OFF
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse("Blanked state must reset on system screen off", RedEyeState.isDisplayBlanked)
+        assertFalse("Screen wake lock must release on system screen off", screenWakeLock.isHeld)
+        assertEquals(1, fakeService.systemSleepResetCalls)
+
+        // User wakes phone later -> ACTION_SCREEN_ON guarantees hardware POWER_MODE_NORMAL
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf(false, true), fakeService.displayPowerCalls)
+
+        controller.destroy()
+    }
+
+    @Test
+    fun volumeChordDetectorBlanksOnSimultaneousChordAndWakesOnAnyVolumePress() {
+        val detector = VolumeChordDetector(chordWindowMs = 400L, cooldownMs = 600L)
+
+        // Single volume press does not blank display
+        assertEquals(
+            VolumeKeyAction.NONE,
+            detector.onGetEventLine("/dev/input/event2: 0001 0073 00000001", 1000L, isDisplayBlanked = false)
+        )
+        assertEquals(
+            VolumeKeyAction.NONE,
+            detector.onGetEventLine("/dev/input/event2: 0001 0073 00000000", 1100L, isDisplayBlanked = false)
+        )
+
+        // Long gap (>400ms) between holding Vol Up and tapping Vol Down does not blank
+        assertEquals(
+            VolumeKeyAction.NONE,
+            detector.onGetEventLine("/dev/input/event2: 0001 0073 00000001", 2000L, isDisplayBlanked = false)
+        )
+        assertEquals(
+            VolumeKeyAction.NONE,
+            detector.onGetEventLine("/dev/input/event2: 0001 0072 00000001", 2600L, isDisplayBlanked = false)
+        )
+        detector.onGetEventLine("/dev/input/event2: 0001 0073 00000000", 2650L, isDisplayBlanked = false)
+        detector.onGetEventLine("/dev/input/event2: 0001 0072 00000000", 2660L, isDisplayBlanked = false)
+
+        // Simultaneous Vol Up + Vol Down within 400ms blanks display
+        assertEquals(
+            VolumeKeyAction.NONE,
+            detector.onGetEventLine("/dev/input/event2: 0001 0073 00000001", 4000L, isDisplayBlanked = false)
+        )
+        assertEquals(
+            VolumeKeyAction.BLANK_DISPLAY,
+            detector.onGetEventLine("/dev/input/event2: 0001 0072 00000001", 4120L, isDisplayBlanked = false)
+        )
+
+        // Key repeat (00000002) and releasing chord keys must not wake immediately
+        assertEquals(
+            VolumeKeyAction.NONE,
+            detector.onGetEventLine("/dev/input/event2: 0001 0072 00000002", 4250L, isDisplayBlanked = true)
+        )
+        assertEquals(
+            VolumeKeyAction.NONE,
+            detector.onGetEventLine("/dev/input/event2: 0001 0073 00000000", 4300L, isDisplayBlanked = true)
+        )
+        assertEquals(
+            VolumeKeyAction.NONE,
+            detector.onGetEventLine("/dev/input/event2: 0001 0072 00000000", 4310L, isDisplayBlanked = true)
+        )
+
+        // Press inside 600ms cooldown is ignored; press after cooldown wakes immediately
+        assertEquals(
+            VolumeKeyAction.NONE,
+            detector.onGetEventLine("/dev/input/event2: 0001 0073 00000001", 4500L, isDisplayBlanked = true)
+        )
+        detector.onGetEventLine("/dev/input/event2: 0001 0073 00000000", 4550L, isDisplayBlanked = true)
+
+        assertEquals(
+            VolumeKeyAction.WAKE_DISPLAY,
+            detector.onGetEventLine("/dev/input/event2: EV_KEY KEY_VOLUMEDOWN DOWN", 5000L, isDisplayBlanked = true)
+        )
     }
 
     @Test
@@ -144,7 +299,7 @@ class RedEyeAndroidTest {
         assertEquals(View.VISIBLE, activity.shizukuButton.visibility)
         assertEquals(app.getString(R.string.shizuku_grant_button), activity.shizukuButton.text.toString())
 
-        // Grant permission via callback -> auto-whitelists RedEye and updates UI to ready state
+        // Grant permission via callback -> auto-whitelists RedEye and exposes Screen Off control
         fakeBackend.permissionGranted = true
         fakeBackend.dispatchPermissionResult(
             ShizukuController.REQUEST_CODE_PERMISSION,
@@ -152,6 +307,7 @@ class RedEyeAndroidTest {
         )
 
         assertEquals(View.GONE, activity.shizukuButton.visibility)
+        assertEquals(View.VISIBLE, activity.screenOffButton.visibility)
         assertEquals(app.getString(R.string.shizuku_status_adb_ready), activity.shizukuStatusText.text.toString())
         assertEquals(listOf(app.packageName), fakeService.whitelistCalls)
 
@@ -212,6 +368,54 @@ class RedEyeAndroidTest {
     }
 
     @Test
+    fun screenOffTileServiceBlanksAndWakesScreenWithTrampolineFallback() {
+        val tileService = Robolectric.buildService(RedEyeScreenOffTileService::class.java)
+            .create()
+            .get()
+
+        tileService.onTileAdded()
+        tileService.onStartListening()
+        assertTrue(RedEyeState.isScreenOffTileAdded(app))
+        assertEquals(Tile.STATE_INACTIVE, tileService.qsTile.state)
+
+        // Tap Screen Off tile -> starts RedEyeService with ACTION_BLANK_SCREEN
+        tileService.onClick()
+        assertEquals(Tile.STATE_ACTIVE, tileService.qsTile.state)
+        val blankIntent = shadowOf(app).nextStartedService
+        assertNotNull(blankIntent)
+        assertEquals(RedEyeService.ACTION_BLANK_SCREEN, blankIntent.action)
+        assertTrue(blankIntent.getBooleanExtra(RedEyeService.EXTRA_COLLAPSE_SHADE, false))
+
+        // Tap again while blanked -> sends ACTION_WAKE_SCREEN
+        RedEyeState.setAwake(app, true)
+        RedEyeState.setDisplayBlanked(app, true)
+        tileService.onClick()
+        assertEquals(Tile.STATE_INACTIVE, tileService.qsTile.state)
+        val wakeIntent = shadowOf(app).nextStartedService
+        assertNotNull(wakeIntent)
+        assertEquals(RedEyeService.ACTION_WAKE_SCREEN, wakeIntent.action)
+
+        // Fallback trampoline when Android 14/15 blocks cold FGS start
+        RedEyeState.setDisplayBlanked(app, false)
+        val fallbackTile = Robolectric.buildService(FallbackScreenOffTileService::class.java)
+            .create()
+            .get()
+        fallbackTile.onClick()
+        assertTrue(fallbackTile.trampolineUsed)
+
+        val trampoline = Robolectric.buildActivity(
+            TileTrampolineActivity::class.java,
+            Intent(app, TileTrampolineActivity::class.java).apply {
+                putExtra(TileTrampolineActivity.EXTRA_BLANK_AFTER_START, true)
+            }
+        ).create().get()
+        assertTrue(trampoline.isFinishing)
+        val trampolineIntent = shadowOf(app).nextStartedService
+        assertNotNull(trampolineIntent)
+        assertEquals(RedEyeService.ACTION_BLANK_SCREEN, trampolineIntent.action)
+    }
+
+    @Test
     fun tileServiceFallsBackToTrampolineWhenDirectFgsStartBlocked() {
         val tileService = Robolectric.buildService(FallbackTileService::class.java)
             .create()
@@ -251,11 +455,32 @@ class RedEyeAndroidTest {
         }
     }
 
+    class FallbackScreenOffTileService : RedEyeScreenOffTileService() {
+        var trampolineUsed = false
+
+        override fun blankScreenDirectly() {
+            throw IllegalStateException("Simulated Android 14/15 FGS background restriction")
+        }
+
+        override fun launchTrampoline() {
+            trampolineUsed = true
+        }
+    }
+
     private class FakeRemoteShizukuService : IRedEyeShizukuService.Stub() {
         val disableDozeCalls = mutableListOf<String>()
         val whitelistCalls = mutableListOf<String>()
+        val displayPowerCalls = mutableListOf<Boolean>()
         var enableDozeCalls = 0
         var dozeDisabled = false
+        var displayPowerSupported = true
+        var startVolumeMonitorCalls = 0
+        var stopVolumeMonitorCalls = 0
+        var systemSleepResetCalls = 0
+        var collapseStatusBarCalls = 0
+        var unregisterClientCalls = 0
+        var registeredToken: IBinder? = null
+        var registeredCallback: IRedEyeShizukuCallback? = null
 
         override fun destroy() = Unit
         override fun exit() = Unit
@@ -279,6 +504,42 @@ class RedEyeAndroidTest {
 
         override fun isDozeDisabled(): Boolean = dozeDisabled
         override fun getUid(): Int = 2000
+
+        override fun setDisplayPower(on: Boolean): Boolean {
+            displayPowerCalls.add(on)
+            return displayPowerSupported
+        }
+
+        override fun isDisplayPowerSupported(): Boolean = displayPowerSupported
+
+        override fun registerClient(clientToken: IBinder?, callback: IRedEyeShizukuCallback?) {
+            registeredToken = clientToken
+            registeredCallback = callback
+        }
+
+        override fun unregisterClient() {
+            unregisterClientCalls++
+            registeredToken = null
+            registeredCallback = null
+        }
+
+        override fun startVolumeKeyMonitor(): Boolean {
+            startVolumeMonitorCalls++
+            return true
+        }
+
+        override fun stopVolumeKeyMonitor() {
+            stopVolumeMonitorCalls++
+        }
+
+        override fun notifySystemSleepReset() {
+            systemSleepResetCalls++
+        }
+
+        override fun collapseStatusBar(): Boolean {
+            collapseStatusBarCalls++
+            return true
+        }
     }
 
     private class FakeShizukuBackend(

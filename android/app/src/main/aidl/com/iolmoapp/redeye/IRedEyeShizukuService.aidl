@@ -1,5 +1,7 @@
 package com.iolmoapp.redeye;
 
+import com.iolmoapp.redeye.IRedEyeShizukuCallback;
+
 interface IRedEyeShizukuService {
     // Reserved destroy transaction code required by Shizuku server
     void destroy() = 16777114;
@@ -10,4 +12,12 @@ interface IRedEyeShizukuService {
     boolean whitelistPackage(String packageName) = 4;
     boolean isDozeDisabled() = 5;
     int getUid() = 6;
+    boolean setDisplayPower(boolean on) = 7;
+    boolean isDisplayPowerSupported() = 8;
+    void registerClient(IBinder clientToken, IRedEyeShizukuCallback callback) = 9;
+    void unregisterClient() = 10;
+    boolean startVolumeKeyMonitor() = 11;
+    void stopVolumeKeyMonitor() = 12;
+    void notifySystemSleepReset() = 13;
+    boolean collapseStatusBar() = 14;
 }

@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Binder
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -130,6 +131,11 @@ object ShizukuController {
     const val SHIZUKU_DOWNLOAD_URL = "https://shizuku.rikka.app/download/"
     const val REQUEST_CODE_PERMISSION = 4001
 
+    interface VolumeKeyListener {
+        fun onVolumeChordBlankRequest()
+        fun onVolumeWakeRequest()
+    }
+
     private val lock = Any()
     private val initialized = AtomicBoolean(false)
     private val whitelistedOnce = AtomicBoolean(false)
@@ -138,6 +144,9 @@ object ShizukuController {
     private val defaultExecutor: Executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "redeye-shizuku").apply { isDaemon = true }
     }
+
+    // Live token handed to RedEyeShizukuService so DeathRecipient restores display + Doze if we die.
+    private val clientToken: Binder = Binder()
 
     internal var backend: ShizukuBackend = LiveShizukuBackend()
     internal var executor: Executor = defaultExecutor
@@ -148,10 +157,24 @@ object ShizukuController {
     private var desiredAwake: Boolean = false
     @Volatile
     private var dozeDisabledByUs: Boolean = false
+    @Volatile
+    private var displayBlankedByUs: Boolean = false
+    @Volatile
+    private var volumeKeyListener: VolumeKeyListener? = null
 
     private var boundService: IRedEyeShizukuService? = null
     private var bindingInProgress: Boolean = false
     private val pendingActions = ArrayDeque<(IRedEyeShizukuService) -> Unit>()
+
+    private val remoteCallback = object : IRedEyeShizukuCallback.Stub() {
+        override fun onVolumeChordBlankRequest() {
+            mainHandler.post { volumeKeyListener?.onVolumeChordBlankRequest() }
+        }
+
+        override fun onVolumeWakeRequest() {
+            mainHandler.post { volumeKeyListener?.onVolumeWakeRequest() }
+        }
+    }
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -168,6 +191,10 @@ object ShizukuController {
                 )
             }
         }
+    }
+
+    fun setVolumeKeyListener(listener: VolumeKeyListener?) {
+        volumeKeyListener = listener
     }
 
     fun addStatusListener(listener: () -> Unit) {
@@ -233,36 +260,108 @@ object ShizukuController {
                 return
             }
             withService(ctx) { service ->
+                runCatching { service.registerClient(clientToken, remoteCallback) }
                 val disabled = runCatching { service.disableDoze(ctx.packageName) }.getOrDefault(false)
                 if (desiredAwake) {
                     dozeDisabledByUs = disabled
                     RedEyeState.setShizukuDozeDisabled(ctx, disabled)
-                } else if (disabled) {
+                    runCatching { service.startVolumeKeyMonitor() }
+                } else {
                     // User toggled OFF while disableDoze was in flight; restore immediately.
-                    runCatching { service.enableDoze() }
+                    runCatching { service.stopVolumeKeyMonitor() }
+                    if (displayBlankedByUs) {
+                        runCatching { service.setDisplayPower(true) }
+                    }
+                    if (disabled) {
+                        runCatching { service.enableDoze() }
+                    }
+                    runCatching { service.unregisterClient() }
                     dozeDisabledByUs = false
+                    displayBlankedByUs = false
                     RedEyeState.setShizukuDozeDisabled(ctx, false)
+                    RedEyeState.setDisplayBlanked(ctx, false)
                     unbindLocked(ctx.packageName)
                 }
                 notifyStatusListeners()
             }
         } else {
-            val shouldRestore = dozeDisabledByUs || synchronized(lock) { boundService != null }
+            val needRestoreDisplay = displayBlankedByUs || RedEyeState.isDisplayBlanked
+            val shouldRestore = dozeDisabledByUs || needRestoreDisplay ||
+                synchronized(lock) { boundService != null }
             RedEyeState.setShizukuDozeDisabled(ctx, false)
+            RedEyeState.setDisplayBlanked(ctx, false)
             if (shouldRestore && getStatus(ctx) == ShizukuStatus.GRANTED) {
                 withService(ctx) { service ->
                     if (!desiredAwake) {
+                        runCatching { service.stopVolumeKeyMonitor() }
+                        if (needRestoreDisplay || displayBlankedByUs) {
+                            runCatching { service.setDisplayPower(true) }
+                        }
                         runCatching { service.enableDoze() }
+                        runCatching { service.unregisterClient() }
                         dozeDisabledByUs = false
+                        displayBlankedByUs = false
                         unbindLocked(ctx.packageName)
                     }
                     notifyStatusListeners()
                 }
             } else {
                 dozeDisabledByUs = false
+                displayBlankedByUs = false
                 unbindLocked(ctx.packageName)
                 notifyStatusListeners()
             }
+        }
+    }
+
+    fun setDisplayPower(context: Context, on: Boolean, onResult: ((Boolean) -> Unit)? = null) {
+        init(context)
+        val ctx = context.applicationContext
+        if (getStatus(ctx) != ShizukuStatus.GRANTED) {
+            if (on) displayBlankedByUs = false
+            postResult(onResult, false)
+            return
+        }
+        withService(ctx) { service ->
+            if (!on) {
+                runCatching { service.registerClient(clientToken, remoteCallback) }
+                runCatching { service.startVolumeKeyMonitor() }
+            }
+            val ok = runCatching { service.setDisplayPower(on) }.getOrDefault(false)
+            if (!on && ok) {
+                displayBlankedByUs = true
+            } else if (on) {
+                displayBlankedByUs = false
+            }
+            postResult(onResult, ok)
+        }
+    }
+
+    fun markDisplayAwakeLocally() {
+        displayBlankedByUs = false
+    }
+
+    fun collapseStatusBar(context: Context, onComplete: (() -> Unit)? = null) {
+        init(context)
+        val ctx = context.applicationContext
+        if (getStatus(ctx) != ShizukuStatus.GRANTED) {
+            if (onComplete != null) mainHandler.post(onComplete)
+            return
+        }
+        withService(ctx) { service ->
+            runCatching { service.collapseStatusBar() }
+            if (onComplete != null) mainHandler.post(onComplete)
+        }
+    }
+
+    fun notifySystemSleepReset(context: Context) {
+        init(context)
+        displayBlankedByUs = false
+        val ctx = context.applicationContext
+        val current = synchronized(lock) { boundService } ?: return
+        if (getStatus(ctx) != ShizukuStatus.GRANTED) return
+        executor.execute {
+            runCatching { current.notifySystemSleepReset() }
         }
     }
 
@@ -302,7 +401,12 @@ object ShizukuController {
             pendingActions.clear()
         }
         dozeDisabledByUs = false
-        appContext?.let { RedEyeState.setShizukuDozeDisabled(it, false) }
+        displayBlankedByUs = false
+        appContext?.let { ctx ->
+            RedEyeState.setShizukuDozeDisabled(ctx, false)
+            RedEyeState.setDisplayBlanked(ctx, false)
+        }
+        mainHandler.post { volumeKeyListener?.onVolumeWakeRequest() }
         notifyStatusListeners()
     }
 
@@ -364,6 +468,8 @@ object ShizukuController {
                         bindingInProgress = false
                         pendingActions.clear()
                     }
+                    appContext?.let { RedEyeState.setDisplayBlanked(it, false) }
+                    mainHandler.post { volumeKeyListener?.onVolumeWakeRequest() }
                     notifyStatusListeners()
                 }
             )
@@ -380,6 +486,15 @@ object ShizukuController {
         }
         if (hadConnection) {
             backend.unbindUserService(packageName, remove = true)
+        }
+    }
+
+    private fun postResult(onResult: ((Boolean) -> Unit)?, value: Boolean) {
+        if (onResult == null) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            onResult(value)
+        } else {
+            mainHandler.post { onResult(value) }
         }
     }
 
@@ -411,6 +526,8 @@ object ShizukuController {
         appContext = null
         desiredAwake = false
         dozeDisabledByUs = false
+        displayBlankedByUs = false
+        volumeKeyListener = null
         backend = testBackend
         executor = testExecutor
     }

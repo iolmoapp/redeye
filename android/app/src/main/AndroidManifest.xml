@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
@@ -47,7 +48,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-toggled kernel stay-awake lock keeping CPU awake during standby (with optional Shizuku ADB Doze lock) until turned off." />
+                android:value="User-toggled stay-awake lock keeping CPU awake in standby and optionally blanking physical display power via Shizuku without sleeping foreground apps." />
         </service>
 
         <provider
@@ -63,6 +64,20 @@
             android:exported="true"
             android:icon="@drawable/ic_tile_awake"
             android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
+        <service
+            android:name=".RedEyeScreenOffTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_screen_off"
+            android:label="@string/tile_screen_off_label"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
