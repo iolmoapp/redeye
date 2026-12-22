@@ -28,7 +28,7 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
 
     private val monitorLock = Any()
     private var monitorThread: Thread? = null
-    private var monitorProcess: Process? = null
+    private var monitorProcess: java.lang.Process? = null
     private val monitorRunning = AtomicBoolean(false)
 
     private val clientDeathRecipient = IBinder.DeathRecipient {
@@ -166,7 +166,7 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
 
     private fun runVolumeKeyMonitorLoop() {
         val detector = VolumeChordDetector()
-        var proc: Process? = null
+        var proc: java.lang.Process? = null
         try {
             proc = ProcessBuilder("getevent")
                 .redirectErrorStream(true)
@@ -214,7 +214,7 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
     }
 
     private fun stopVolumeKeyMonitorInternal() {
-        val proc: Process?
+        val proc: java.lang.Process?
         val thread: Thread?
         synchronized(monitorLock) {
             monitorRunning.set(false)
