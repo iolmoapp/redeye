@@ -174,12 +174,12 @@ jobs:
 
           Keep your Mac, Windows PC, Linux laptop, or Android device awake from a single click in your top bar, pull-down Quick Settings, or minimal toggle dashboard.
 
-          ### What's New in v1.0.5
-          - **Android Hardware Screen-Off Awake Mode (`RedEye-Android.apk`):** Cuts physical display panel power and HWC scanout via Shizuku (`DisplayControl` + `SurfaceControl.setDisplayPowerMode(POWER_MODE_OFF)`) **without** calling `PowerManager.goToSleep()` — keeping foreground apps like WhatsApp voice recording, streams, and downloads uninterrupted with zero OLED burn-in.
-          - **Multiple Safe Triggers (works on HyperOS / Android 14–16):** Blank screen via **Vol↑ + Vol↓** simultaneous press, the **Screen Off** notification button, the new **Screen Off** Quick Settings switch (`RedEyeScreenOffTileService`), or the dashboard button; wake instantly with **any Volume key** (handled directly inside Shizuku with Android 15/16 brightness nudge) or double-tap on the optional non-focusable **Pocket Touch Shield**.
-          - **Crash & OEM Failsafes:** Shizuku `IBinder.DeathRecipient` automatically restores display power and Doze if HyperOS kills RedEye, and `ACTION_SCREEN_OFF`/`ACTION_SCREEN_ON` hooks cleanly resync state if the physical Power button is pressed while blanked.
-          - **Android CI verification:** Expanded Robolectric unit tests covering hardware display blank/wake lifecycle, `VolumeChordDetector`, system Power-key reset/recovery, and `RedEyeScreenOffTileService` + trampoline fallback.
-          - **Desktop platforms unchanged:** macOS, Windows, and Linux remain identical to `v1.0.4`.
+          ### What's New in v1.0.6
+          - **Android Power Button → Screen-Off Awake (`EVIOCGRAB` via Shizuku):** While RedEye is ON, RedEye grabs the dedicated hardware Power-key evdev node (`pmic_pwrkey` / `qpnp_pon`) using Linux `EVIOCGRAB` inside Shizuku (UID 2000), so clicking the physical **Power button** cuts only the physical OLED panel & HWC scanout (`SurfaceControl.setDisplayPowerMode(POWER_MODE_OFF)`) instead of calling `goToSleep()` — keeping WhatsApp voice recording and all foreground apps running uninterrupted even on HyperOS.
+          - **Strict Device Safety & Kernel Auto-Release:** `PowerKeyDeviceScanner` refuses touchscreens (`xiaomi-touch` / `ABS` events), fingerprint sensors, headsets, and keyboards; `EVIOCGRAB` is automatically released by the Linux kernel on fd close or process death, released whenever the device enters real sleep (`ACTION_SCREEN_OFF`), and re-acquired on wake (`ACTION_SCREEN_ON`). Long-press Power still forwards the power menu, and shared Volume keys on PMIC nodes are forwarded cleanly via `IInputManager`.
+          - **Full Fallback Parity:** Screen Off Quick Settings tile, Notification **Screen Off** button, **Vol↑ + Vol↓** chord, any-Volume instant wake, and optional **Pocket Touch Shield** all remain active if a ROM restricts evdev grab.
+          - **Android CI verification:** Added unit tests for `PowerKeyDeviceScanner` (including rejecting Xiaomi touchscreens that advertise `0074`), 64-bit/32-bit binary `input_event` decoding, Power-key blank/wake callbacks, and `ACTION_SCREEN_OFF`/`ON` grab handoff.
+          - **Desktop platforms unchanged:** macOS, Windows, and Linux remain identical to `v1.0.5`.
 
           ### Downloads
           - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)

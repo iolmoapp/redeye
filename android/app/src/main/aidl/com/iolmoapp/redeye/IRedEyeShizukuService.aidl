@@ -20,4 +20,7 @@ interface IRedEyeShizukuService {
     void stopVolumeKeyMonitor() = 12;
     void notifySystemSleepReset() = 13;
     boolean collapseStatusBar() = 14;
+    boolean startPowerKeyGrab() = 15;
+    void stopPowerKeyGrab() = 16;
+    String getPowerKeyGrabStatus() = 17;
 }

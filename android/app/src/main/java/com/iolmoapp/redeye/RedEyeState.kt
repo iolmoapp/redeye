@@ -16,6 +16,7 @@ object RedEyeState {
     private val awakeFlag = AtomicBoolean(false)
     private val shizukuDozeDisabledFlag = AtomicBoolean(false)
     private val displayBlankedFlag = AtomicBoolean(false)
+    private val powerKeyGrabbedFlag = AtomicBoolean(false)
     private val listeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
     private val shizukuListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
     private val displayBlankListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
@@ -29,6 +30,9 @@ object RedEyeState {
 
     val isDisplayBlanked: Boolean
         get() = displayBlankedFlag.get()
+
+    val isPowerKeyGrabbed: Boolean
+        get() = powerKeyGrabbedFlag.get()
 
     fun setAwake(context: Context, awake: Boolean) {
         val changed = awakeFlag.getAndSet(awake) != awake
@@ -60,6 +64,18 @@ object RedEyeState {
             dispatchOnMain {
                 for (listener in displayBlankListeners) {
                     listener(blanked)
+                }
+            }
+            requestTileSync(context)
+        }
+    }
+
+    fun setPowerKeyGrabbed(context: Context, grabbed: Boolean) {
+        val changed = powerKeyGrabbedFlag.getAndSet(grabbed) != grabbed
+        if (changed) {
+            dispatchOnMain {
+                for (listener in shizukuListeners) {
+                    listener(shizukuDozeDisabledFlag.get())
                 }
             }
             requestTileSync(context)
@@ -144,6 +160,7 @@ object RedEyeState {
         awakeFlag.set(false)
         shizukuDozeDisabledFlag.set(false)
         displayBlankedFlag.set(false)
+        powerKeyGrabbedFlag.set(false)
         listeners.clear()
         shizukuListeners.clear()
         displayBlankListeners.clear()

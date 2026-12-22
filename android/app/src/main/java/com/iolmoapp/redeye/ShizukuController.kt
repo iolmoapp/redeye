@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import rikka.shizuku.Shizuku
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executor
@@ -131,9 +132,11 @@ object ShizukuController {
     const val SHIZUKU_DOWNLOAD_URL = "https://shizuku.rikka.app/download/"
     const val REQUEST_CODE_PERMISSION = 4001
 
-    interface VolumeKeyListener {
+    interface HardwareKeyListener {
         fun onVolumeChordBlankRequest()
         fun onVolumeWakeRequest()
+        fun onPowerKeyBlankRequest()
+        fun onPowerKeyWakeRequest()
     }
 
     private val lock = Any()
@@ -145,7 +148,7 @@ object ShizukuController {
         Thread(r, "redeye-shizuku").apply { isDaemon = true }
     }
 
-    // Live token handed to RedEyeShizukuService so DeathRecipient restores display + Doze if we die.
+    // Live token handed to RedEyeShizukuService so DeathRecipient restores Power + display + Doze if we die.
     private val clientToken: Binder = Binder()
 
     internal var backend: ShizukuBackend = LiveShizukuBackend()
@@ -160,7 +163,7 @@ object ShizukuController {
     @Volatile
     private var displayBlankedByUs: Boolean = false
     @Volatile
-    private var volumeKeyListener: VolumeKeyListener? = null
+    private var hardwareKeyListener: HardwareKeyListener? = null
 
     private var boundService: IRedEyeShizukuService? = null
     private var bindingInProgress: Boolean = false
@@ -168,11 +171,19 @@ object ShizukuController {
 
     private val remoteCallback = object : IRedEyeShizukuCallback.Stub() {
         override fun onVolumeChordBlankRequest() {
-            mainHandler.post { volumeKeyListener?.onVolumeChordBlankRequest() }
+            mainHandler.post { hardwareKeyListener?.onVolumeChordBlankRequest() }
         }
 
         override fun onVolumeWakeRequest() {
-            mainHandler.post { volumeKeyListener?.onVolumeWakeRequest() }
+            mainHandler.post { hardwareKeyListener?.onVolumeWakeRequest() }
+        }
+
+        override fun onPowerKeyBlankRequest() {
+            mainHandler.post { hardwareKeyListener?.onPowerKeyBlankRequest() }
+        }
+
+        override fun onPowerKeyWakeRequest() {
+            mainHandler.post { hardwareKeyListener?.onPowerKeyWakeRequest() }
         }
     }
 
@@ -193,8 +204,8 @@ object ShizukuController {
         }
     }
 
-    fun setVolumeKeyListener(listener: VolumeKeyListener?) {
-        volumeKeyListener = listener
+    fun setHardwareKeyListener(listener: HardwareKeyListener?) {
+        hardwareKeyListener = listener
     }
 
     fun addStatusListener(listener: () -> Unit) {
@@ -256,6 +267,7 @@ object ShizukuController {
         if (awake) {
             if (getStatus(ctx) != ShizukuStatus.GRANTED) {
                 RedEyeState.setShizukuDozeDisabled(ctx, false)
+                RedEyeState.setPowerKeyGrabbed(ctx, false)
                 notifyStatusListeners()
                 return
             }
@@ -265,9 +277,18 @@ object ShizukuController {
                 if (desiredAwake) {
                     dozeDisabledByUs = disabled
                     RedEyeState.setShizukuDozeDisabled(ctx, disabled)
+                    val pm = ctx.getSystemService(PowerManager::class.java)
+                    val interactive = pm?.isInteractive != false
+                    val grabbed = if (interactive) {
+                        runCatching { service.startPowerKeyGrab() }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    RedEyeState.setPowerKeyGrabbed(ctx, grabbed)
                     runCatching { service.startVolumeKeyMonitor() }
                 } else {
                     // User toggled OFF while disableDoze was in flight; restore immediately.
+                    runCatching { service.stopPowerKeyGrab() }
                     runCatching { service.stopVolumeKeyMonitor() }
                     if (displayBlankedByUs) {
                         runCatching { service.setDisplayPower(true) }
@@ -278,6 +299,7 @@ object ShizukuController {
                     runCatching { service.unregisterClient() }
                     dozeDisabledByUs = false
                     displayBlankedByUs = false
+                    RedEyeState.setPowerKeyGrabbed(ctx, false)
                     RedEyeState.setShizukuDozeDisabled(ctx, false)
                     RedEyeState.setDisplayBlanked(ctx, false)
                     unbindLocked(ctx.packageName)
@@ -287,12 +309,14 @@ object ShizukuController {
         } else {
             val needRestoreDisplay = displayBlankedByUs || RedEyeState.isDisplayBlanked
             val shouldRestore = dozeDisabledByUs || needRestoreDisplay ||
-                synchronized(lock) { boundService != null }
+                RedEyeState.isPowerKeyGrabbed || synchronized(lock) { boundService != null }
+            RedEyeState.setPowerKeyGrabbed(ctx, false)
             RedEyeState.setShizukuDozeDisabled(ctx, false)
             RedEyeState.setDisplayBlanked(ctx, false)
             if (shouldRestore && getStatus(ctx) == ShizukuStatus.GRANTED) {
                 withService(ctx) { service ->
                     if (!desiredAwake) {
+                        runCatching { service.stopPowerKeyGrab() }
                         runCatching { service.stopVolumeKeyMonitor() }
                         if (needRestoreDisplay || displayBlankedByUs) {
                             runCatching { service.setDisplayPower(true) }
@@ -311,6 +335,43 @@ object ShizukuController {
                 unbindLocked(ctx.packageName)
                 notifyStatusListeners()
             }
+        }
+    }
+
+    fun setPowerKeyGrabEnabled(context: Context, enabled: Boolean) {
+        init(context)
+        val ctx = context.applicationContext
+        if (getStatus(ctx) != ShizukuStatus.GRANTED) {
+            RedEyeState.setPowerKeyGrabbed(ctx, false)
+            return
+        }
+        val current = synchronized(lock) { boundService }
+        if (current == null) {
+            if (!enabled) {
+                RedEyeState.setPowerKeyGrabbed(ctx, false)
+                return
+            }
+            if (!desiredAwake) return
+            withService(ctx) { service ->
+                val grabbed = if (desiredAwake) {
+                    runCatching { service.startPowerKeyGrab() }.getOrDefault(false)
+                } else {
+                    false
+                }
+                RedEyeState.setPowerKeyGrabbed(ctx, grabbed)
+                notifyStatusListeners()
+            }
+            return
+        }
+        executor.execute {
+            if (enabled && desiredAwake) {
+                val grabbed = runCatching { current.startPowerKeyGrab() }.getOrDefault(false)
+                RedEyeState.setPowerKeyGrabbed(ctx, grabbed)
+            } else {
+                runCatching { current.stopPowerKeyGrab() }
+                RedEyeState.setPowerKeyGrabbed(ctx, false)
+            }
+            notifyStatusListeners()
         }
     }
 
@@ -361,7 +422,9 @@ object ShizukuController {
         val current = synchronized(lock) { boundService } ?: return
         if (getStatus(ctx) != ShizukuStatus.GRANTED) return
         executor.execute {
+            runCatching { current.stopPowerKeyGrab() }
             runCatching { current.notifySystemSleepReset() }
+            RedEyeState.setPowerKeyGrabbed(ctx, false)
         }
     }
 
@@ -403,10 +466,11 @@ object ShizukuController {
         dozeDisabledByUs = false
         displayBlankedByUs = false
         appContext?.let { ctx ->
+            RedEyeState.setPowerKeyGrabbed(ctx, false)
             RedEyeState.setShizukuDozeDisabled(ctx, false)
             RedEyeState.setDisplayBlanked(ctx, false)
         }
-        mainHandler.post { volumeKeyListener?.onVolumeWakeRequest() }
+        mainHandler.post { hardwareKeyListener?.onPowerKeyWakeRequest() }
         notifyStatusListeners()
     }
 
@@ -468,8 +532,11 @@ object ShizukuController {
                         bindingInProgress = false
                         pendingActions.clear()
                     }
-                    appContext?.let { RedEyeState.setDisplayBlanked(it, false) }
-                    mainHandler.post { volumeKeyListener?.onVolumeWakeRequest() }
+                    appContext?.let { ctx ->
+                        RedEyeState.setPowerKeyGrabbed(ctx, false)
+                        RedEyeState.setDisplayBlanked(ctx, false)
+                    }
+                    mainHandler.post { hardwareKeyListener?.onPowerKeyWakeRequest() }
                     notifyStatusListeners()
                 }
             )
@@ -527,7 +594,7 @@ object ShizukuController {
         desiredAwake = false
         dozeDisabledByUs = false
         displayBlankedByUs = false
-        volumeKeyListener = null
+        hardwareKeyListener = null
         backend = testBackend
         executor = testExecutor
     }

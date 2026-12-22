@@ -14,8 +14,10 @@ import kotlin.system.exitProcess
  * Privileged Shizuku UserService running under ADB (UID 2000) or Root (UID 0).
  * - Disables Android Doze / Device Idle while RedEye is active and restores it on turn-off.
  * - Controls physical display power mode (POWER_MODE_OFF / NORMAL) without sleeping Android.
- * - Streams hardware Volume key events via `getevent` for 1-hand blank/wake without root.
- * - Monitors client process death via IBinder.DeathRecipient to guarantee display/Doze recovery.
+ * - Grabs dedicated hardware Power-key evdev node via Linux EVIOCGRAB so clicking Power toggles
+ *   hardware display power directly instead of putting foreground apps to sleep (kernel auto-ungrabs on close/death).
+ * - Streams hardware Volume key events via `getevent` as backup blank/wake triggers.
+ * - Monitors client process death via IBinder.DeathRecipient to guarantee display/Power/Doze recovery.
  */
 class RedEyeShizukuService : IRedEyeShizukuService.Stub {
 
@@ -31,9 +33,32 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
     private var monitorProcess: java.lang.Process? = null
     private val monitorRunning = AtomicBoolean(false)
 
+    private val powerKeyGrabber = PowerKeyGrabber(
+        isDisplayBlanked = { displayBlanked.get() },
+        onShortPowerBlank = {
+            dispatchCallback { it.onPowerKeyBlankRequest() }
+        },
+        onPowerWake = {
+            // Restore physical panel immediately inside Shizuku UID 2000 before app IPC.
+            setDisplayPower(true)
+            dispatchCallback { it.onPowerKeyWakeRequest() }
+        },
+        onVolumeWake = {
+            setDisplayPower(true)
+            dispatchCallback { it.onVolumeWakeRequest() }
+        },
+        onLongPowerPress = {
+            runCommand(4096, "input", "keyevent", "--longpress", "26")
+        },
+        onForwardKey = { keyCode, isDown ->
+            PowerKeyGrabber.injectKeyEvent(keyCode, isDown)
+        }
+    )
+
     private val clientDeathRecipient = IBinder.DeathRecipient {
         // App process crashed or was killed by OEM battery manager (e.g. HyperOS):
-        // immediately restore display power and Doze before exiting.
+        // release Power-key grab immediately and restore display power + Doze.
+        powerKeyGrabber.stop()
         stopVolumeKeyMonitorInternal()
         if (displayBlanked.getAndSet(false)) {
             runCatching {
@@ -42,7 +67,7 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
             }
         }
         if (dozeDisabledByUs.getAndSet(false)) {
-            runCatching { runCommand("dumpsys", "deviceidle", "enable") }
+            runCatching { runCommand(4096, "dumpsys", "deviceidle", "enable") }
         }
         exitProcess(0)
     }
@@ -54,6 +79,7 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
     constructor(context: Context) : super()
 
     override fun destroy() {
+        powerKeyGrabber.stop()
         stopVolumeKeyMonitorInternal()
         unlinkClientLocked()
         if (displayBlanked.getAndSet(false)) {
@@ -63,7 +89,7 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
             }
         }
         if (dozeDisabledByUs.getAndSet(false)) {
-            runCatching { runCommand("dumpsys", "deviceidle", "enable") }
+            runCatching { runCommand(4096, "dumpsys", "deviceidle", "enable") }
         }
         exitProcess(0)
     }
@@ -76,18 +102,18 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
 
     override fun whitelistPackage(packageName: String?): Boolean {
         val pkg = sanitizePackageName(packageName) ?: return false
-        val wl = runCommand("dumpsys", "deviceidle", "whitelist", "+$pkg")
+        val wl = runCommand(4096, "dumpsys", "deviceidle", "whitelist", "+$pkg")
         // Best-effort standby bucket & appops allowlist for aggressive OEM skins (e.g. HyperOS)
-        runCommand("am", "set-standby-bucket", pkg, "active")
-        runCommand("cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow")
-        runCommand("cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow")
-        runCommand("cmd", "appops", "set", pkg, "WAKE_LOCK", "allow")
+        runCommand(4096, "am", "set-standby-bucket", pkg, "active")
+        runCommand(4096, "cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow")
+        runCommand(4096, "cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow")
+        runCommand(4096, "cmd", "appops", "set", pkg, "WAKE_LOCK", "allow")
         return wl.ok && !wl.hasPermissionDenial
     }
 
     override fun disableDoze(packageName: String?): Boolean {
         sanitizePackageName(packageName)?.let { whitelistPackage(it) }
-        val res = runCommand("dumpsys", "deviceidle", "disable")
+        val res = runCommand(4096, "dumpsys", "deviceidle", "disable")
         if (!res.ok || res.hasPermissionDenial) return false
         val disabled = isDozeDisabled() || !res.output.contains("Unknown command", ignoreCase = true)
         if (disabled) dozeDisabledByUs.set(true)
@@ -96,12 +122,12 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
 
     override fun enableDoze(): Boolean {
         dozeDisabledByUs.set(false)
-        val res = runCommand("dumpsys", "deviceidle", "enable")
+        val res = runCommand(4096, "dumpsys", "deviceidle", "enable")
         return res.ok && !res.hasPermissionDenial
     }
 
     override fun isDozeDisabled(): Boolean {
-        val res = runCommand("dumpsys", "deviceidle", "enabled")
+        val res = runCommand(4096, "dumpsys", "deviceidle", "enabled")
         if (!res.ok || res.hasPermissionDenial) return false
         val trimmed = res.output.trim()
         return trimmed == "0" || trimmed.equals("false", ignoreCase = true)
@@ -127,9 +153,21 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
     }
 
     override fun collapseStatusBar(): Boolean {
-        val res = runCommand("cmd", "statusbar", "collapse")
+        val res = runCommand(4096, "cmd", "statusbar", "collapse")
         return res.ok && !res.hasPermissionDenial
     }
+
+    override fun startPowerKeyGrab(): Boolean {
+        // Safety rule: never grab the hardware Power button if we cannot blank/wake the display.
+        if (!DisplayPowerBridge.isSupported()) return false
+        return powerKeyGrabber.start()
+    }
+
+    override fun stopPowerKeyGrab() {
+        powerKeyGrabber.stop()
+    }
+
+    override fun getPowerKeyGrabStatus(): String = powerKeyGrabber.statusDetail
 
     override fun registerClient(token: IBinder?, callback: IRedEyeShizukuCallback?) {
         synchronized(clientLock) {
@@ -189,7 +227,6 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
                     )
                     when (action) {
                         VolumeKeyAction.WAKE_DISPLAY -> {
-                            // Restore panel immediately inside Shizuku UID 2000 so wake never waits on app IPC.
                             setDisplayPower(true)
                             dispatchCallback { it.onVolumeWakeRequest() }
                         }
@@ -201,7 +238,7 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
                 }
             }
         } catch (_: Exception) {
-            // Best-effort: device may restrict /dev/input under SELinux; UI/notification triggers still work.
+            // Best-effort: device may restrict /dev/input under SELinux; UI/tile triggers still work.
         } finally {
             runCatching { proc?.destroyForcibly() }
             synchronized(monitorLock) {
@@ -250,15 +287,15 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
     // until a brightness recalculation triggers; shift by +/-1 and restore original value immediately.
     private fun nudgeBrightnessForWake() {
         runCatching {
-            val current = runCommand("settings", "get", "system", "screen_brightness")
+            val current = runCommand(4096, "settings", "get", "system", "screen_brightness")
                 .output
                 .trim()
                 .toIntOrNull()
                 ?: return
             if (current < 0) return
             val nudged = if (current > 1) current - 1 else current + 1
-            runCommand("settings", "put", "system", "screen_brightness", nudged.toString())
-            runCommand("settings", "put", "system", "screen_brightness", current.toString())
+            runCommand(4096, "settings", "put", "system", "screen_brightness", nudged.toString())
+            runCommand(4096, "settings", "put", "system", "screen_brightness", current.toString())
         }
     }
 
@@ -276,7 +313,7 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
             return raw.takeIf { PACKAGE_REGEX.matches(it) }
         }
 
-        fun runCommand(vararg args: String): CommandResult {
+        fun runCommand(maxOutputChars: Int = 4096, vararg args: String): CommandResult {
             return try {
                 val process = ProcessBuilder(*args)
                     .redirectErrorStream(true)
@@ -286,7 +323,7 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
                     runCatching {
                         BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                             var line = reader.readLine()
-                            while (line != null && outBuf.length < 4096) {
+                            while (line != null && outBuf.length < maxOutputChars) {
                                 if (outBuf.isNotEmpty()) outBuf.append('\n')
                                 outBuf.append(line)
                                 line = reader.readLine()

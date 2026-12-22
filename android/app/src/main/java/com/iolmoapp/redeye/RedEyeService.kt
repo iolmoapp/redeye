@@ -40,7 +40,7 @@ class RedEyeService : Service() {
         refreshNotificationIfAwake()
     }
 
-    private val volumeKeyListener = object : ShizukuController.VolumeKeyListener {
+    private val hardwareKeyListener = object : ShizukuController.HardwareKeyListener {
         override fun onVolumeChordBlankRequest() {
             if (RedEyeState.isAwake && !RedEyeState.isDisplayBlanked) {
                 enterDisplayBlankMode()
@@ -52,24 +52,40 @@ class RedEyeService : Service() {
             ShizukuController.markDisplayAwakeLocally()
             exitDisplayBlankMode(restoreHardware = false)
         }
+
+        override fun onPowerKeyBlankRequest() {
+            if (RedEyeState.isAwake && !RedEyeState.isDisplayBlanked) {
+                enterDisplayBlankMode()
+            }
+        }
+
+        override fun onPowerKeyWakeRequest() {
+            ShizukuController.markDisplayAwakeLocally()
+            exitDisplayBlankMode(restoreHardware = false)
+        }
     }
 
     private val systemEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    // User pressed physical Power while display was blanked: sync state so
-                    // Touch Shield never lingers over the lockscreen and panel wakes cleanly.
+                    // Phone entered real OS standby: release Power-key grab so physical Power can
+                    // always wake the phone from real sleep, and clear any Touch Shield overlay.
                     if (RedEyeState.isDisplayBlanked || pendingBlankRunnable != null) {
                         needsWakeRestoreOnScreenOn = true
                         exitDisplayBlankMode(restoreHardware = false)
                         ShizukuController.notifySystemSleepReset(this@RedEyeService)
+                    } else if (RedEyeState.isPowerKeyGrabbed) {
+                        ShizukuController.setPowerKeyGrabEnabled(this@RedEyeService, false)
                     }
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     if (needsWakeRestoreOnScreenOn) {
                         needsWakeRestoreOnScreenOn = false
                         ShizukuController.setDisplayPower(this@RedEyeService, true)
+                    }
+                    if (RedEyeState.isAwake && !cleanedUp) {
+                        ShizukuController.setPowerKeyGrabEnabled(this@RedEyeService, true)
                     }
                 }
                 ACTION_VOLUME_CHANGED -> {
@@ -87,7 +103,7 @@ class RedEyeService : Service() {
     override fun onCreate() {
         super.onCreate()
         ShizukuController.init(this)
-        ShizukuController.setVolumeKeyListener(volumeKeyListener)
+        ShizukuController.setHardwareKeyListener(hardwareKeyListener)
         RedEyeState.addShizukuListener(shizukuDozeListener)
         RedEyeState.addDisplayBlankListener(displayBlankListener)
         registerSystemEventReceiver()
@@ -139,7 +155,7 @@ class RedEyeService : Service() {
 
     override fun onDestroy() {
         unregisterSystemEventReceiver()
-        ShizukuController.setVolumeKeyListener(null)
+        ShizukuController.setHardwareKeyListener(null)
         RedEyeState.removeShizukuListener(shizukuDozeListener)
         RedEyeState.removeDisplayBlankListener(displayBlankListener)
         cleanupAwakeState()
@@ -359,7 +375,9 @@ class RedEyeService : Service() {
             Settings.canDrawOverlays(this)
 
         val textRes = when {
+            blanked && RedEyeState.isPowerKeyGrabbed -> R.string.notification_text_screen_off_power
             blanked -> R.string.notification_text_screen_off
+            RedEyeState.isPowerKeyGrabbed -> R.string.notification_text_shizuku_power
             RedEyeState.isShizukuDozeDisabled -> R.string.notification_text_shizuku
             else -> R.string.notification_text
         }

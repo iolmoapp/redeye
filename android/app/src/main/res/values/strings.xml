@@ -15,6 +15,7 @@
     <string name="screen_off_button">Turn Off Screen (Keep Alive)</string>
     <string name="wake_screen_button">Wake Screen</string>
     <string name="screen_off_hint">Vol↑+Vol↓ blanks screen · Any Vol wakes</string>
+    <string name="screen_off_hint_power">Power button toggles screen off · Long-press for menu</string>
     <string name="pocket_shield_hint">Enable Pocket Touch Shield (blocks pocket taps)</string>
     <string name="battery_unrestricted_hint">Allow unrestricted battery for long sessions</string>
     <string name="shizuku_grant_button">Grant Shizuku ADB Access</string>
@@ -24,7 +25,9 @@
     <string name="shizuku_status_adb_ready">Shizuku ADB ready</string>
     <string name="shizuku_status_root_ready">Shizuku Root ready</string>
     <string name="shizuku_status_adb_active">Shizuku ADB active · Doze off</string>
+    <string name="shizuku_status_adb_power_active">Shizuku ADB active · Power → Screen Off</string>
     <string name="shizuku_status_root_active">Shizuku Root active · Doze off</string>
+    <string name="shizuku_status_root_power_active">Shizuku Root active · Power → Screen Off</string>
     <string name="shizuku_hint_permission">Allow Shizuku so RedEye disables Doze and blanks display via ADB</string>
     <string name="shizuku_hint_denied">Allow RedEye inside Shizuku for ADB Doze &amp; Screen Off</string>
     <string name="shizuku_hint_not_running">Start Shizuku to disable Doze &amp; blank display via ADB</string>
@@ -33,7 +36,9 @@
     <string name="notification_title">Staying Awake</string>
     <string name="notification_text">Kernel stays awake in standby</string>
     <string name="notification_text_shizuku">Kernel awake · Doze off · Vol↑+Vol↓ blanks screen</string>
+    <string name="notification_text_shizuku_power">Power button blanks screen · Apps stay running</string>
     <string name="notification_text_screen_off">Display off · Press Volume to wake</string>
+    <string name="notification_text_screen_off_power">Display off · Press Power or Volume to wake</string>
     <string name="notification_screen_off">Screen Off</string>
     <string name="notification_wake_screen">Wake Screen</string>
     <string name="notification_turn_off">Turn Off</string>

@@ -488,6 +488,9 @@ class MainActivity : Activity() {
         screenOffButton.text = getString(
             if (blanked) R.string.wake_screen_button else R.string.screen_off_button
         )
+        screenOffHintText.text = getString(
+            if (RedEyeState.isPowerKeyGrabbed) R.string.screen_off_hint_power else R.string.screen_off_hint
+        )
         screenOffHintText.visibility = if (shizukuGranted) View.VISIBLE else View.GONE
     }
 
@@ -509,15 +512,18 @@ class MainActivity : Activity() {
                 shizukuButton.visibility = View.GONE
                 val rootMode = ShizukuController.isRootMode()
                 val dozeOff = RedEyeState.isShizukuDozeDisabled
+                val powerGrabbed = RedEyeState.isPowerKeyGrabbed
                 shizukuStatusText.text = getString(
                     when {
+                        powerGrabbed && rootMode -> R.string.shizuku_status_root_power_active
+                        powerGrabbed -> R.string.shizuku_status_adb_power_active
                         dozeOff && rootMode -> R.string.shizuku_status_root_active
                         dozeOff -> R.string.shizuku_status_adb_active
                         rootMode -> R.string.shizuku_status_root_ready
                         else -> R.string.shizuku_status_adb_ready
                     }
                 )
-                shizukuStatusText.setTextColor(if (dozeOff) amber else muted)
+                shizukuStatusText.setTextColor(if (dozeOff || powerGrabbed) amber else muted)
                 shizukuStatusText.visibility = View.VISIBLE
 
                 if (!autoWhitelistedShizuku) {
