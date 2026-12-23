@@ -10,6 +10,16 @@
         AllowsTransparency="True"
         Background="Transparent">
 
+    <Window.TaskbarItemInfo>
+        <TaskbarItemInfo x:Name="TaskbarInfo">
+            <TaskbarItemInfo.ThumbButtonInfos>
+                <ThumbButtonInfo x:Name="TaskbarToggleButton"
+                                 Description="Keep Awake"
+                                 Click="TaskbarToggleButton_Click" />
+            </TaskbarItemInfo.ThumbButtonInfos>
+        </TaskbarItemInfo>
+    </Window.TaskbarItemInfo>
+
     <Window.Resources>
         <Style x:Key="FlatIconButton" TargetType="Button">
             <Setter Property="Background" Value="Transparent" />

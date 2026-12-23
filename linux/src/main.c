@@ -836,6 +836,18 @@ static void build_ui(void) {
     app_indicator_set_menu(G.indicator, GTK_MENU(menu));
 }
 
+static int run_status_json(void) {
+    detect_paths();
+    bool setup = check_setup_complete();
+    bool awake = read_sleep_disabled();
+    bool keep_screen_on = load_keep_screen_on();
+    printf("{\"awake\":%s,\"keepScreenOn\":%s,\"setupComplete\":%s}\n",
+           awake ? "true" : "false",
+           keep_screen_on ? "true" : "false",
+           setup ? "true" : "false");
+    return 0;
+}
+
 static int run_self_check(void) {
     detect_paths();
     bool setup = check_setup_complete();
@@ -929,9 +941,13 @@ static int on_command_line(GApplication *application, GApplicationCommandLine *c
     char **argv = g_application_command_line_get_arguments(cmdline, &argc);
     bool background = false;
     bool check_gui = false;
+    bool toggle = false;
+    bool toggle_screen = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--background") == 0) background = true;
         if (strcmp(argv[i], "--check-gui") == 0) check_gui = true;
+        if (strcmp(argv[i], "--toggle") == 0) { toggle = true; background = true; }
+        if (strcmp(argv[i], "--toggle-screen") == 0) { toggle_screen = true; background = true; }
     }
     g_strfreev(argv);
 
@@ -950,6 +966,15 @@ static int on_command_line(GApplication *application, GApplicationCommandLine *c
         }
     }
 
+    if (toggle) {
+        G.setup_complete = check_setup_complete();
+        G.is_awake = read_sleep_disabled();
+        perform_toggle(!G.is_awake);
+    }
+    if (toggle_screen) {
+        apply_keep_screen_on(!G.keep_screen_on);
+    }
+
     if (!background || check_gui) {
         show_dashboard();
     }
@@ -963,6 +988,9 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--check") == 0) {
             return run_self_check();
+        }
+        if (strcmp(argv[i], "--status") == 0) {
+            return run_status_json();
         }
     }
 

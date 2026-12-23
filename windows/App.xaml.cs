@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls.Primitives;
+using System.Windows.Shell;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
@@ -13,23 +14,32 @@ public partial class App : System.Windows.Application
 {
     private const string MutexName = "Global\\com.iolmoapp.redeye.mutex";
     private const string ShowEventName = "Global\\com.iolmoapp.redeye.show";
+    private const string ToggleEventName = "Global\\com.iolmoapp.redeye.toggle";
+    private const string ToggleScreenEventName = "Global\\com.iolmoapp.redeye.togglescreen";
+    private const string ToggleWidgetEventName = "Global\\com.iolmoapp.redeye.togglewidget";
 
     private Mutex? _instanceMutex;
     private EventWaitHandle? _showEvent;
+    private EventWaitHandle? _toggleEvent;
+    private EventWaitHandle? _toggleScreenEvent;
+    private EventWaitHandle? _toggleWidgetEvent;
     private Forms.NotifyIcon? _trayIcon;
     private Forms.ContextMenuStrip? _trayMenu;
     private Forms.ToolStripMenuItem? _menuStatusItem;
     private Forms.ToolStripMenuItem? _menuToggleItem;
     private Forms.ToolStripMenuItem? _menuKeepScreenOnItem;
+    private Forms.ToolStripMenuItem? _menuDesktopWidgetItem;
     private Forms.ToolStripMenuItem? _menuLoginItem;
     private Icon? _awakeIcon;
     private Icon? _normalIcon;
     private MainWindow? _dashboard;
+    private MiniWidgetWindow? _miniWidget;
     private DispatcherTimer? _pollTimer;
 
     private readonly SleepController _controller = new();
     private bool _isSleepDisabled;
     private bool _keepScreenOn;
+    private bool _showDesktopWidget;
     private bool _hasInitializedState;
     private bool _isBusy;
     private int _stateGeneration;
@@ -69,7 +79,7 @@ public partial class App : System.Windows.Application
             {
                 var (toggleOk, toggleReport) = _controller.RunToggleRoundTripTest();
 
-                // Verify WPF MainWindow ToggleButton, MugButton & KeepScreenOnButton click handlers fire cleanly
+                // Verify WPF MainWindow & MiniWidgetWindow click handlers fire cleanly
                 int clickCount = 0;
                 int screenToggleCount = 0;
                 var testWin = new MainWindow(
@@ -82,10 +92,28 @@ public partial class App : System.Windows.Application
                 testWin.MugButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                 testWin.KeepScreenOnButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                 testWin.UpdateState(true, true, false, null);
-                bool uiOk = clickCount == 2 && screenToggleCount == 1 && testWin.StatusText.Text == "Staying Awake · Screen On";
+
+                int widgetClickCount = 0;
+                var testMini = new MiniWidgetWindow(
+                    onToggle: () => widgetClickCount++,
+                    onOpenDashboard: () => { },
+                    onHideWidget: () => { },
+                    onPositionChanged: (_, _) => { },
+                    initialAwake: false,
+                    initialKeepScreenOn: false,
+                    savedLeft: null,
+                    savedTop: null
+                );
+                testMini.WidgetToggleButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                testMini.UpdateState(true, true, false);
+                bool widgetOk = widgetClickCount == 1 && testMini.WidgetStatusText.Text == "Awake · Screen";
+                testMini.ForceClose();
+
+                bool uiOk = clickCount == 2 && screenToggleCount == 1 &&
+                            testWin.StatusText.Text == "Staying Awake · Screen On" && widgetOk;
                 testWin.ForceClose();
 
-                report = $"{{\"selfCheck\":{report},\"toggleTest\":{toggleReport},\"uiClicks\":{clickCount},\"screenToggles\":{screenToggleCount},\"uiOk\":{(uiOk ? "true" : "false")}}}";
+                report = $"{{\"selfCheck\":{report},\"toggleTest\":{toggleReport},\"uiClicks\":{clickCount},\"screenToggles\":{screenToggleCount},\"widgetClicks\":{widgetClickCount},\"widgetOk\":{(widgetOk ? "true" : "false")},\"uiOk\":{(uiOk ? "true" : "false")}}}";
                 if (!string.IsNullOrEmpty(outArg)) File.WriteAllText(outArg, report);
                 Environment.Exit(toggleOk && uiOk ? 0 : 3);
                 return;
@@ -96,13 +124,21 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        bool argToggle = e.Args.Any(a => a.Equals("--toggle", StringComparison.OrdinalIgnoreCase));
+        bool argToggleScreen = e.Args.Any(a => a.Equals("--toggle-screen", StringComparison.OrdinalIgnoreCase));
+        bool argToggleWidget = e.Args.Any(a => a.Equals("--toggle-widget", StringComparison.OrdinalIgnoreCase));
+
         bool createdNew;
         _instanceMutex = new Mutex(true, MutexName, out createdNew);
         if (!createdNew)
         {
+            string eventToSignal = argToggle ? ToggleEventName
+                : argToggleScreen ? ToggleScreenEventName
+                : argToggleWidget ? ToggleWidgetEventName
+                : ShowEventName;
             try
             {
-                using var ev = EventWaitHandle.OpenExisting(ShowEventName);
+                using var ev = EventWaitHandle.OpenExisting(eventToSignal);
                 ev.Set();
             }
             catch { }
@@ -119,11 +155,40 @@ public partial class App : System.Windows.Application
             executeOnlyOnce: false
         );
 
+        _toggleEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ToggleEventName);
+        ThreadPool.RegisterWaitForSingleObject(
+            _toggleEvent,
+            (_, _) => Dispatcher.BeginInvoke(ToggleSleep),
+            null,
+            Timeout.Infinite,
+            executeOnlyOnce: false
+        );
+
+        _toggleScreenEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ToggleScreenEventName);
+        ThreadPool.RegisterWaitForSingleObject(
+            _toggleScreenEvent,
+            (_, _) => Dispatcher.BeginInvoke(ToggleKeepScreenOn),
+            null,
+            Timeout.Infinite,
+            executeOnlyOnce: false
+        );
+
+        _toggleWidgetEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ToggleWidgetEventName);
+        ThreadPool.RegisterWaitForSingleObject(
+            _toggleWidgetEvent,
+            (_, _) => Dispatcher.BeginInvoke(ToggleDesktopWidget),
+            null,
+            Timeout.Infinite,
+            executeOnlyOnce: false
+        );
+
         _keepScreenOn = _controller.IsKeepScreenOnEnabled();
+        _showDesktopWidget = _controller.IsDesktopWidgetEnabled();
         _awakeIcon = LoadEmbeddedIcon("RedEye.tray-awake.ico");
         _normalIcon = LoadEmbeddedIcon("RedEye.tray-normal.ico");
 
         BuildPersistentContextMenu();
+        ConfigureJumpList();
 
         _trayIcon = new Forms.NotifyIcon
         {
@@ -141,15 +206,77 @@ public partial class App : System.Windows.Application
         };
 
         RefreshState(forceUpdate: true);
+        if (_showDesktopWidget)
+        {
+            ShowMiniWidget();
+        }
 
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
         _pollTimer.Tick += (_, _) => RefreshState(forceUpdate: false);
         _pollTimer.Start();
 
-        bool background = e.Args.Any(a => a.Equals("--background", StringComparison.OrdinalIgnoreCase));
+        if (argToggle)
+        {
+            Dispatcher.BeginInvoke(ToggleSleep);
+        }
+        if (argToggleScreen)
+        {
+            Dispatcher.BeginInvoke(ToggleKeepScreenOn);
+        }
+        if (argToggleWidget)
+        {
+            Dispatcher.BeginInvoke(ToggleDesktopWidget);
+        }
+
+        bool background = e.Args.Any(a => a.Equals("--background", StringComparison.OrdinalIgnoreCase))
+            || argToggle || argToggleScreen || argToggleWidget;
         if (!background)
         {
             ShowDashboard();
+        }
+    }
+
+    private static void ConfigureJumpList()
+    {
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(exe)) return;
+
+            var jumpList = new JumpList();
+            jumpList.JumpItems.Add(new JumpTask
+            {
+                Title = "Toggle Keep Awake",
+                Description = "Switch RedEye sleep lock on or off",
+                ApplicationPath = exe,
+                Arguments = "--toggle",
+                IconResourcePath = exe,
+                CustomCategory = "Quick Switches"
+            });
+            jumpList.JumpItems.Add(new JumpTask
+            {
+                Title = "Toggle Keep Screen On",
+                Description = "Prevent or allow display sleep while RedEye is active",
+                ApplicationPath = exe,
+                Arguments = "--toggle-screen",
+                IconResourcePath = exe,
+                CustomCategory = "Quick Switches"
+            });
+            jumpList.JumpItems.Add(new JumpTask
+            {
+                Title = "Toggle Desktop Switch Widget",
+                Description = "Show or hide the compact desktop toggle switch",
+                ApplicationPath = exe,
+                Arguments = "--toggle-widget",
+                IconResourcePath = exe,
+                CustomCategory = "Quick Switches"
+            });
+            jumpList.Apply();
+            JumpList.SetJumpList(Current, jumpList);
+        }
+        catch
+        {
+            // Non-fatal in restricted or headless shell sessions.
         }
     }
 
@@ -184,6 +311,7 @@ public partial class App : System.Windows.Application
         _stateGeneration++;
         _lastMessage = null;
         _dashboard?.UpdateState(_isSleepDisabled, _keepScreenOn, true, null);
+        _miniWidget?.UpdateState(_isSleepDisabled, _keepScreenOn, true);
 
         bool target = !_isSleepDisabled;
         var (ok, actual, error) = await Task.Run(() => _controller.SetSleepDisabled(target));
@@ -199,6 +327,7 @@ public partial class App : System.Windows.Application
 
         UpdateTrayInPlace();
         _dashboard?.UpdateState(_isSleepDisabled, _keepScreenOn, false, _lastMessage);
+        _miniWidget?.UpdateState(_isSleepDisabled, _keepScreenOn, false);
         if (!ok && (_dashboard == null || !_dashboard.IsVisible))
         {
             ShowDashboard();
@@ -213,6 +342,50 @@ public partial class App : System.Windows.Application
         _controller.ApplyThreadExecutionState(_isSleepDisabled, _keepScreenOn);
         UpdateTrayInPlace();
         _dashboard?.UpdateState(_isSleepDisabled, _keepScreenOn, _isBusy, _lastMessage);
+        _miniWidget?.UpdateState(_isSleepDisabled, _keepScreenOn, _isBusy);
+    }
+
+    public void ToggleDesktopWidget()
+    {
+        SetDesktopWidgetVisible(!_showDesktopWidget);
+    }
+
+    private void SetDesktopWidgetVisible(bool visible)
+    {
+        _showDesktopWidget = visible;
+        _controller.SetDesktopWidgetEnabled(visible);
+        if (visible)
+        {
+            ShowMiniWidget();
+        }
+        else
+        {
+            _miniWidget?.Hide();
+        }
+        UpdateTrayInPlace();
+    }
+
+    private void ShowMiniWidget()
+    {
+        if (_miniWidget == null)
+        {
+            var (left, top) = _controller.GetDesktopWidgetPosition();
+            _miniWidget = new MiniWidgetWindow(
+                onToggle: ToggleSleep,
+                onOpenDashboard: ShowDashboard,
+                onHideWidget: () => SetDesktopWidgetVisible(false),
+                onPositionChanged: (x, y) => _controller.SetDesktopWidgetPosition(x, y),
+                initialAwake: _isSleepDisabled,
+                initialKeepScreenOn: _keepScreenOn,
+                savedLeft: left,
+                savedTop: top
+            );
+        }
+        _miniWidget.UpdateState(_isSleepDisabled, _keepScreenOn, _isBusy);
+        if (!_miniWidget.IsVisible)
+        {
+            _miniWidget.Show();
+        }
     }
 
     private async void RefreshState(bool forceUpdate)
@@ -236,6 +409,7 @@ public partial class App : System.Windows.Application
         {
             UpdateTrayInPlace();
             _dashboard?.UpdateState(_isSleepDisabled, _keepScreenOn, _isBusy, _lastMessage);
+            _miniWidget?.UpdateState(_isSleepDisabled, _keepScreenOn, _isBusy);
         }
     }
 
@@ -249,6 +423,12 @@ public partial class App : System.Windows.Application
             Checked = _keepScreenOn
         };
         _menuKeepScreenOnItem.Click += (_, _) => Dispatcher.BeginInvoke(ToggleKeepScreenOn);
+
+        _menuDesktopWidgetItem = new Forms.ToolStripMenuItem("Show Desktop Switch Widget")
+        {
+            Checked = _showDesktopWidget
+        };
+        _menuDesktopWidgetItem.Click += (_, _) => Dispatcher.BeginInvoke(ToggleDesktopWidget);
 
         _menuLoginItem = new Forms.ToolStripMenuItem("Launch at Login")
         {
@@ -269,6 +449,7 @@ public partial class App : System.Windows.Application
         _trayMenu.Items.Add(_menuToggleItem);
         _trayMenu.Items.Add(new Forms.ToolStripSeparator());
         _trayMenu.Items.Add(_menuKeepScreenOnItem);
+        _trayMenu.Items.Add(_menuDesktopWidgetItem);
         _trayMenu.Items.Add(_menuLoginItem);
         _trayMenu.Items.Add(new Forms.ToolStripSeparator());
         _trayMenu.Items.Add("Quit RedEye", null, (_, _) => ShutdownApp());
@@ -296,6 +477,10 @@ public partial class App : System.Windows.Application
         {
             _menuKeepScreenOnItem.Checked = _keepScreenOn;
         }
+        if (_menuDesktopWidgetItem != null)
+        {
+            _menuDesktopWidgetItem.Checked = _showDesktopWidget;
+        }
         if (_menuLoginItem != null)
         {
             _menuLoginItem.Checked = _controller.IsLaunchAtLoginEnabled();
@@ -318,8 +503,12 @@ public partial class App : System.Windows.Application
         _awakeIcon?.Dispose();
         _normalIcon?.Dispose();
 
+        _miniWidget?.ForceClose();
         _dashboard?.ForceClose();
         _showEvent?.Dispose();
+        _toggleEvent?.Dispose();
+        _toggleScreenEvent?.Dispose();
+        _toggleWidgetEvent?.Dispose();
         _instanceMutex?.ReleaseMutex();
         _instanceMutex?.Dispose();
         Shutdown();

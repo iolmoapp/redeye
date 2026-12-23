@@ -9,3 +9,12 @@ Terminal=false
 Categories=Utility;System;
 Keywords=sleep;awake;caffeine;suspend;lid;pmset;
 StartupNotify=false
+Actions=toggle;keep-screen-on;
+
+[Desktop Action toggle]
+Name=Toggle Keep Awake
+Exec=/usr/bin/redeye --toggle
+
+[Desktop Action keep-screen-on]
+Name=Toggle Keep Screen On
+Exec=/usr/bin/redeye --toggle-screen

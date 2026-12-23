@@ -3,6 +3,7 @@ package com.iolmoapp.redeye
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.StatusBarManager
+import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -50,11 +51,13 @@ class MainActivity : Activity() {
     internal lateinit var screenOffHintText: TextView
     private lateinit var tileButton: TextView
     private lateinit var tileStatusText: TextView
+    internal lateinit var widgetButton: TextView
     private lateinit var overlayLink: TextView
     private lateinit var batteryLink: TextView
 
     private var autoRequestedShizuku = false
     private var autoWhitelistedShizuku = false
+    private var autoPromptedTileThisLaunch = false
 
     private val density: Float
         get() = resources.displayMetrics.density
@@ -116,6 +119,7 @@ class MainActivity : Activity() {
         super.onResume()
         refreshScreenOffUi()
         refreshTileAndBatteryHints()
+        maybeAutoPromptQuickSettingsTile()
     }
 
     override fun onStop() {
@@ -425,6 +429,28 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(10) }
         )
 
+        // Home Screen switch widget 1-tap pin button (Android 8+, hides once pinned)
+        widgetButton = TextView(this).apply {
+            text = getString(R.string.add_widget_button)
+            setTextColor(Color.argb(210, 255, 255, 255))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(9), dp(16), dp(9))
+            background = createPillBackground(highlight = false)
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+            setOnClickListener { requestPinHomeWidget() }
+        }
+        centerCol.addView(
+            widgetButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        )
+
         content.addView(
             centerCol,
             FrameLayout.LayoutParams(
@@ -679,12 +705,37 @@ class MainActivity : Activity() {
             tileStatusText.visibility = View.GONE
         }
 
+        val canPinWidget = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            runCatching { AppWidgetManager.getInstance(this)?.isRequestPinAppWidgetSupported == true }
+                .getOrDefault(false)
+        val widgetPinned = RedEyeAppWidgetProvider.hasPinnedWidgets(this)
+        widgetButton.visibility = if (canPinWidget && !widgetPinned) View.VISIBLE else View.GONE
+
         val hasOverlay = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
         overlayLink.visibility = if (shizukuGranted && !hasOverlay) View.VISIBLE else View.GONE
 
         val pm = getSystemService(PowerManager::class.java)
         val unrestricted = pm?.isIgnoringBatteryOptimizations(packageName) == true
         batteryLink.visibility = if (unrestricted) View.GONE else View.VISIBLE
+    }
+
+    private fun maybeAutoPromptQuickSettingsTile() {
+        if (autoPromptedTileThisLaunch) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (RedEyeState.isTileAdded(this) || RedEyeState.wasTileAutoPrompted(this)) return
+        autoPromptedTileThisLaunch = true
+        RedEyeState.setTileAutoPrompted(this, true)
+        requestAddQuickSettingsTile()
+    }
+
+    private fun requestPinHomeWidget() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = AppWidgetManager.getInstance(this) ?: return
+        if (!manager.isRequestPinAppWidgetSupported) return
+        val provider = ComponentName(this, RedEyeAppWidgetProvider::class.java)
+        runCatching {
+            manager.requestPinAppWidget(provider, null, null)
+        }
     }
 
     private fun requestAddQuickSettingsTile() {

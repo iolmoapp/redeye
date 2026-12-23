@@ -40,6 +40,7 @@ class RedEyeAndroidTest {
         app = RuntimeEnvironment.getApplication()
         RedEyeState.resetForTest()
         RedEyeState.setTileAdded(app, false)
+        RedEyeState.setTileAutoPrompted(app, false)
         RedEyeState.setKeepScreenOn(app, false)
         ShadowPowerManager.reset()
         fakeService = FakeRemoteShizukuService()
@@ -608,6 +609,45 @@ class RedEyeAndroidTest {
 
         controller.destroy()
         assertFalse(RedEyeState.isPowerKeyGrabbed)
+    }
+
+    @Test
+    fun appWidgetProviderTogglesServiceAndBuildsRemoteViews() {
+        val provider = RedEyeAppWidgetProvider()
+
+        // Tap widget when sleep enabled -> starts RedEyeService
+        provider.onReceive(app, Intent(app, RedEyeAppWidgetProvider::class.java).apply {
+            action = RedEyeAppWidgetProvider.ACTION_TOGGLE
+        })
+        val started = shadowOf(app).nextStartedService
+        assertNotNull("Expected widget tap to start RedEyeService", started)
+        assertEquals(RedEyeService.ACTION_START, started.action)
+
+        // Verify RemoteViews inflate cleanly in both sleep and awake (+ keepScreenOn) states
+        val awakeViews = RedEyeAppWidgetProvider.buildRemoteViews(app, awake = true, keepScreenOn = true)
+        val awakeView = awakeViews.apply(app, android.widget.FrameLayout(app))
+        val statusText = awakeView.findViewById<android.widget.TextView>(R.id.widget_status)
+        assertEquals("Staying Awake · Screen On", statusText.text.toString())
+
+        // Tap widget while awake -> stops RedEyeService
+        RedEyeState.setAwake(app, true)
+        provider.onReceive(app, Intent(app, RedEyeAppWidgetProvider::class.java).apply {
+            action = RedEyeAppWidgetProvider.ACTION_TOGGLE
+        })
+        val stopped = shadowOf(app).nextStoppedService
+        assertNotNull("Expected second widget tap to stop RedEyeService", stopped)
+
+        val sleepViews = RedEyeAppWidgetProvider.buildRemoteViews(app, awake = false, keepScreenOn = false)
+        val sleepView = sleepViews.apply(app, android.widget.FrameLayout(app))
+        val sleepStatus = sleepView.findViewById<android.widget.TextView>(R.id.widget_status)
+        assertEquals("Sleep Enabled", sleepStatus.text.toString())
+    }
+
+    @Test
+    fun mainActivityAutoPromptsQuickSettingsTileOnce() {
+        assertFalse(RedEyeState.wasTileAutoPrompted(app))
+        Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        assertTrue("Expected first launch to auto-prompt QS tile once", RedEyeState.wasTileAutoPrompted(app))
     }
 
     @Test

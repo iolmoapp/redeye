@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 object RedEyeState {
     private const val PREFS_NAME = "redeye_prefs"
     private const val KEY_TILE_ADDED = "tile_added"
+    private const val KEY_TILE_AUTO_PROMPTED = "tile_auto_prompted"
     private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
 
     private val awakeFlag = AtomicBoolean(false)
@@ -160,6 +161,19 @@ object RedEyeState {
             .apply()
     }
 
+    fun wasTileAutoPrompted(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_TILE_AUTO_PROMPTED, false)
+
+    fun setTileAutoPrompted(context: Context, prompted: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_TILE_AUTO_PROMPTED, prompted)
+            .apply()
+    }
+
     fun requestTileSync(context: Context) {
         val appCtx = context.applicationContext
         runCatching {
@@ -167,6 +181,9 @@ object RedEyeState {
                 appCtx,
                 ComponentName(appCtx, RedEyeTileService::class.java)
             )
+        }
+        runCatching {
+            RedEyeAppWidgetProvider.updateAllWidgets(appCtx)
         }
     }
 

@@ -1,0 +1,8 @@
+{
+  "uuid": "redeye@iolmoapp.com",
+  "name": "RedEye Quick Toggle",
+  "description": "One-click RedEye system sleep lock toggle in GNOME Quick Settings (Control Center).",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "url": "https://github.com/iolmoapp/redeye",
+  "version": 1
+}

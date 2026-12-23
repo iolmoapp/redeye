@@ -12,6 +12,9 @@ public sealed class SavedPowerState
     public bool Active { get; set; }
     public bool ManagedByPowerScheme { get; set; }
     public bool KeepScreenOn { get; set; }
+    public bool ShowDesktopWidget { get; set; }
+    public double? DesktopWidgetLeft { get; set; }
+    public double? DesktopWidgetTop { get; set; }
     public bool HasLidSetting { get; set; }
     public uint AcLidAction { get; set; } = 1;
     public uint DcLidAction { get; set; } = 1;
@@ -133,6 +136,32 @@ public sealed class SleepController
         SaveState(state);
     }
 
+    public bool IsDesktopWidgetEnabled()
+    {
+        return LoadState()?.ShowDesktopWidget ?? false;
+    }
+
+    public void SetDesktopWidgetEnabled(bool enabled)
+    {
+        var state = LoadState() ?? new SavedPowerState();
+        state.ShowDesktopWidget = enabled;
+        SaveState(state);
+    }
+
+    public (double? left, double? top) GetDesktopWidgetPosition()
+    {
+        var state = LoadState();
+        return (state?.DesktopWidgetLeft, state?.DesktopWidgetTop);
+    }
+
+    public void SetDesktopWidgetPosition(double left, double top)
+    {
+        var state = LoadState() ?? new SavedPowerState();
+        state.DesktopWidgetLeft = left;
+        state.DesktopWidgetTop = top;
+        SaveState(state);
+    }
+
     public bool IsLaunchAtLoginEnabled()
     {
         using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
@@ -215,6 +244,12 @@ public sealed class SleepController
             {
                 var backup = existing is { Active: true } ? existing : CaptureCurrentBackup(ref scheme, keepScreenOn);
                 backup.KeepScreenOn = keepScreenOn;
+                if (existing != null)
+                {
+                    backup.ShowDesktopWidget = existing.ShowDesktopWidget;
+                    backup.DesktopWidgetLeft = existing.DesktopWidgetLeft;
+                    backup.DesktopWidgetTop = existing.DesktopWidgetTop;
+                }
                 var writeRes = ApplyAwakeScheme(ref scheme, backup);
 
                 if (writeRes == ErrorAccessDenied && allowElevate)

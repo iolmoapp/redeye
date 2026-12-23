@@ -1,0 +1,109 @@
+<Window x:Class="RedEye.MiniWidgetWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="RedEye Switch"
+        Width="208"
+        Height="68"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Topmost="True">
+
+    <Window.Resources>
+        <Style x:Key="FlatPillButton" TargetType="Button">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Border x:Name="WidgetBorder"
+            Margin="6"
+            CornerRadius="18"
+            BorderBrush="#26FFFFFF"
+            BorderThickness="1"
+            MouseLeftButtonDown="Widget_MouseLeftButtonDown"
+            MouseRightButtonUp="Widget_MouseRightButtonUp">
+        <Border.Background>
+            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Color="#EE1C1D24" Offset="0" />
+                <GradientStop Color="#EE111216" Offset="1" />
+            </LinearGradientBrush>
+        </Border.Background>
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.45" Color="Black" />
+        </Border.Effect>
+
+        <Grid Margin="11,0,11,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <Border Grid.Column="0"
+                    Width="30" Height="30"
+                    CornerRadius="8"
+                    VerticalAlignment="Center">
+                <Image x:Name="WidgetMugImage"
+                       Source="pack://application:,,,/Resources/mug-hero.png"
+                       Stretch="UniformToFill"
+                       RenderOptions.BitmapScalingMode="HighQuality">
+                    <Image.Clip>
+                        <RectangleGeometry RadiusX="8" RadiusY="8" Rect="0,0,30,30" />
+                    </Image.Clip>
+                </Image>
+            </Border>
+
+            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="9,0,8,0">
+                <TextBlock Text="RedEye"
+                           FontSize="12.5"
+                           FontWeight="SemiBold"
+                           Foreground="White" />
+                <TextBlock x:Name="WidgetStatusText"
+                           Text="Sleep"
+                           FontSize="10"
+                           Foreground="#99FFFFFF"
+                           TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+
+            <Button x:Name="WidgetToggleButton"
+                    Grid.Column="2"
+                    Style="{StaticResource FlatPillButton}"
+                    Click="WidgetToggleButton_Click"
+                    VerticalAlignment="Center">
+                <Border x:Name="WidgetSwitchTrack"
+                        Width="44" Height="24"
+                        CornerRadius="12"
+                        Background="#303340"
+                        BorderBrush="#22FFFFFF"
+                        BorderThickness="1">
+                    <Grid>
+                        <Ellipse x:Name="WidgetSwitchThumb"
+                                 Width="18" Height="18"
+                                 Fill="White"
+                                 HorizontalAlignment="Left"
+                                 VerticalAlignment="Center"
+                                 Margin="2,0,0,0">
+                            <Ellipse.RenderTransform>
+                                <TranslateTransform x:Name="WidgetThumbTransform" X="0" />
+                            </Ellipse.RenderTransform>
+                        </Ellipse>
+                    </Grid>
+                </Border>
+            </Button>
+        </Grid>
+    </Border>
+</Window>

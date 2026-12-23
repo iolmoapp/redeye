@@ -13,6 +13,9 @@
     <string name="add_tile_button">Add Quick Settings Switch</string>
     <string name="tile_added_hint">Quick Settings switch ready</string>
     <string name="tile_manual_hint">Pull down Quick Settings, tap Edit, and drag RedEye into your active switches.</string>
+    <string name="add_widget_button">Add Home Screen Widget</string>
+    <string name="widget_label">RedEye Switch</string>
+    <string name="widget_description">One-tap stay-awake toggle switch</string>
     <string name="screen_off_hint">Vol↑+Vol↓ blanks screen · Any Vol wakes</string>
     <string name="screen_off_hint_power">Power button blanks screen · Long-press for menu</string>
     <string name="wake_screen_button">Wake Screen</string>

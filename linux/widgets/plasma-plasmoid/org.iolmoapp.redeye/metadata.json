@@ -1,0 +1,19 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Authors": [
+      {
+        "Name": "iolmoapp"
+      }
+    ],
+    "Category": "System Information",
+    "Description": "One-click system sleep lock switch for RedEye",
+    "Icon": "redeye",
+    "Id": "org.iolmoapp.redeye",
+    "License": "MIT",
+    "Name": "RedEye",
+    "Version": "1.2",
+    "Website": "https://github.com/iolmoapp/redeye"
+  },
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

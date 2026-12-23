@@ -18,20 +18,23 @@ permissions:
 jobs:
   build-macos:
     name: macOS (Universal arm64 + x86_64)
-    runs-on: macos-15-intel
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
-      - name: Build macOS Universal App, DMG, and ZIP
+      - name: Build macOS Universal App, Control Center Extension, DMG, and ZIP
         run: |
           chmod +x macos/build.sh
           ./macos/build.sh
-      - name: Smoke-test Universal binary
+      - name: Smoke-test Universal binary & WidgetKit Control Extension
         run: |
           lipo -info macos/build/RedEye.app/Contents/MacOS/RedEye
+          lipo -info macos/build/RedEye.app/Contents/PlugIns/RedEyeControls.appex/Contents/MacOS/RedEyeControls
+          codesign --verify --deep --strict macos/build/RedEye.app
           OUT=$(./macos/build/RedEye.app/Contents/MacOS/RedEye --check)
           echo "$OUT"
           echo "$OUT" | grep -q '"heroIconOk":true'
           echo "$OUT" | grep -q '"displayAssertionOk":true'
+          echo "$OUT" | grep -q '"controlsExtensionOk":true'
       - uses: actions/upload-artifact@v7
         with:
           name: redeye-macos
@@ -62,7 +65,7 @@ jobs:
           $json = if (Test-Path win-check.json) { Get-Content win-check.json -Raw } else { "<missing>" }
           Write-Host "Windows self-check: $json"
           if ($p.ExitCode -ne 0) { throw "Self-check exited with code $($p.ExitCode): $json" }
-          if ($json -notmatch '"uiOk":true' -or $json -notmatch '"passed":true') { throw "Toggle/UI test failed: $json" }
+          if ($json -notmatch '"uiOk":true' -or $json -notmatch '"widgetOk":true' -or $json -notmatch '"passed":true') { throw "Toggle/UI test failed: $json" }
       - uses: actions/upload-artifact@v7
         with:
           name: redeye-windows-${{ matrix.rid }}
@@ -95,6 +98,14 @@ jobs:
           OUT=$(/usr/bin/redeye --check)
           echo "Linux --check: $OUT"
           echo "$OUT" | grep -q '"iconsOk":true'
+          STATUS_OUT=$(/usr/bin/redeye --status)
+          echo "Linux --status: $STATUS_OUT"
+          echo "$STATUS_OUT" | grep -q '"awake":'
+          test -f /usr/share/gnome-shell/extensions/redeye@iolmoapp.com/extension.js
+          test -f /usr/share/gnome-shell/extensions/redeye@iolmoapp.com/metadata.json
+          test -f /usr/share/plasma/plasmoids/org.iolmoapp.redeye/metadata.json
+          test -f /usr/share/plasma/plasmoids/org.iolmoapp.redeye/contents/ui/main.qml
+          grep -q "Actions=toggle;keep-screen-on;" /usr/share/applications/redeye.desktop
           GUI_OUT=$(dbus-run-session -- xvfb-run -a /usr/bin/redeye --check-gui)
           echo "Linux --check-gui: $GUI_OUT"
           echo "$GUI_OUT" | grep -q '"guiTestPassed":true'
@@ -136,6 +147,8 @@ jobs:
           echo "$BADGING" | grep -q "package: name='com.iolmoapp.redeye'"
           MANIFEST=$("$BUILD_TOOLS/aapt2" dump xmltree dist/RedEye-Android.apk --file AndroidManifest.xml)
           echo "$MANIFEST" | grep -q "com.iolmoapp.redeye.RedEyeTileService"
+          echo "$MANIFEST" | grep -q "com.iolmoapp.redeye.RedEyeAppWidgetProvider"
+          echo "$MANIFEST" | grep -q "android.appwidget.action.APPWIDGET_UPDATE"
           ! echo "$MANIFEST" | grep -q "RedEyeScreenOffTileService"
           echo "$MANIFEST" | grep -q "android.service.quicksettings.action.QS_TILE"
           echo "$MANIFEST" | grep -q "android.permission.BIND_QUICK_SETTINGS_TILE"
@@ -175,17 +188,12 @@ jobs:
 
           Keep your Mac, Windows PC, Linux laptop, or Android device awake from a single click in your top bar, pull-down Quick Settings, or minimal toggle dashboard.
 
-          ### What's New in v1.1
-          - **Keep Screen On Setting (All Platforms — macOS, Windows, Linux & Android):** Added a secondary **Keep Screen On** toggle in the dashboard (and desktop tray/menu bar) that keeps the display always on whenever RedEye is enabled, while preserving RedEye's default display-can-sleep behavior when off:
-            - **macOS:** Native IOKit `PreventUserIdleDisplaySleep` assertion (no extra `sudo` prompt needed).
-            - **Windows:** Win32 `ES_DISPLAY_REQUIRED` alongside `ES_SYSTEM_REQUIRED` (persisted in `state.json`, zero UAC prompts).
-            - **Linux:** GTK `GTK_APPLICATION_INHIBIT_IDLE` (GNOME / Wayland portals) + D-Bus `org.freedesktop.ScreenSaver.Inhibit` (KDE / XFCE / Cinnamon / MATE).
-            - **Android:** System-wide `SCREEN_BRIGHT_WAKE_LOCK` + Shizuku shell-domain `IPowerManager` wake lock & `userActivity` heartbeat.
-          - **Removed Android Screen Off Quick Settings Tile:** Dropped `RedEyeScreenOffTileService` and its extra dashboard button now that physical Power-button Screen-Off Awake handles blanking directly (Notification **Screen Off** and **Vol↑ + Vol↓** chord remain available as fallbacks).
-          - **HyperOS 4 / Android 16+ Hardening:**
-            - Holds shell-domain (`UID 2000`) `IPowerManager` CPU & screen wake locks plus `userActivity` pulses inside `RedEyeShizukuService` so HyperOS PowerKeeper/Millet cannot silently strip third-party app wake locks or expire screen timeouts.
-            - Added a background watchdog inside Shizuku that re-enforces `dumpsys deviceidle unforce/disable`, refreshes rolling temp-whitelists, standby buckets, and MIUI/HyperOS AppOps (`10008`/`10021`, `START_FOREGROUND`) for **both** RedEye and Shizuku, and heals dropped `EVIOCGRAB` fds.
-            - Added automatic exponential-backoff rebind in `ShizukuController` if HyperOS kills `:shizuku` mid-session, plus resilient `SurfaceControl` → `DisplayControl` token fallback for Android 16/17.
+          ### What's New in v1.2
+          - **Native Switch Widgets & Control Center Toggles (All Platforms):**
+            - **macOS:** Added an embedded WidgetKit extension (`RedEyeControls.appex`) providing a native **Control Center & Menu Bar toggle** (`ControlWidgetToggle`, macOS 26 Tahoe+) and an **interactive Desktop & Notification Center switch widget** (macOS 14+), synced live via IOKit + `redeye://` / `DistributedNotificationCenter`, plus stabilized `NSStatusItem` menu bar visibility on macOS Tahoe.
+            - **Android:** Added a native **Home Screen Switch Widget** (`RedEyeAppWidgetProvider`, resizable 2×1 / 1×1) with 1-tap **Add Home Screen Widget** pinning, plus a one-time automatic **Quick Settings Switch** prompt on first launch (Android 13+).
+            - **Linux:** Added a native **GNOME Shell Quick Settings (Control Center) toggle extension** (`redeye@iolmoapp.com`, GNOME 45–49), a **KDE Plasma 6 switch widget** (`org.iolmoapp.redeye` Plasmoid), XDG Desktop Quick Actions (`redeye.desktop`), and `--toggle` / `--toggle-screen` / `--status` CLI commands.
+            - **Windows:** Added **Taskbar JumpList Quick Switches**, a **Taskbar Thumbnail Toolbar toggle button**, single-instance `--toggle` / `--toggle-screen` / `--toggle-widget` IPC, and an optional draggable **Desktop Switch Widget** (`Show Desktop Switch Widget` in the tray menu).
 
           ### Downloads
           - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)
@@ -196,10 +204,10 @@ jobs:
           - **Android 7.0+ (Universal):** `RedEye-Android.apk`
 
           ### Platform Notes
-          - **macOS:** Builds are ad-hoc signed; on first launch use right-click → **Open** (or `xattr -dr com.apple.quarantine /Applications/RedEye.app`), then click **Enable Sleep Control** once.
-          - **Windows:** Unsigned `.exe` may show a SmartScreen warning (click **More info → Run anyway**). Restores original AC/DC lid-close and sleep settings automatically when toggled off.
-          - **Linux:** On vanilla GNOME (Fedora/Debian/Arch), install the *AppIndicator and KStatusNotifierItem Support* extension to show the top-bar icon; middle-click the tray icon for 1-click toggle or left-click for the menu.
-          - **Android:** Sideload `RedEye-Android.apk`, grant **Shizuku** ADB access when prompted (recommended for disabling Doze in standby), and tap **Add Quick Settings Switch** (Android 13+) — or pull down Quick Settings → Edit → drag **RedEye** into your active switches.
+          - **macOS:** Builds are ad-hoc signed; on first launch use right-click → **Open** (or `xattr -dr com.apple.quarantine /Applications/RedEye.app`), then click **Enable Sleep Control** once. On macOS 26 Tahoe, open **Control Center → Edit Controls** and search **RedEye** to add the toggle to Control Center or the Menu Bar (and **Edit Widgets** on macOS 14+ for the Desktop/Notification Center switch widget).
+          - **Windows:** Unsigned `.exe` may show a SmartScreen warning (click **More info → Run anyway**). Right-click the tray icon for **Show Desktop Switch Widget**, or right-click RedEye on the Taskbar for **Quick Switches**.
+          - **Linux:** Enable the bundled GNOME Quick Settings toggle with `gnome-extensions enable redeye@iolmoapp.com` (GNOME 45–49), or on KDE Plasma 6 right-click your Panel/Desktop → **Add Widgets** → **RedEye**.
+          - **Android:** Sideload `RedEye-Android.apk`, grant **Shizuku** ADB access when prompted, accept the 1-tap **Quick Settings Switch** prompt (Android 13+), or tap **Add Home Screen Widget** for a Home Screen switch.
           EOF
           )
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then

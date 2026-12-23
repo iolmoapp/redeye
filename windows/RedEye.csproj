@@ -9,7 +9,7 @@
     <ApplicationIcon>..\assets\icons\redeye.ico</ApplicationIcon>
     <AssemblyName>RedEye</AssemblyName>
     <Product>RedEye</Product>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>

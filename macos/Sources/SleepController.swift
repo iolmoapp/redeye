@@ -150,7 +150,15 @@ final class SleepController {
         let probe = SleepController()
         let displayAssertionOK = probe.updateDisplaySleepAssertion(active: true)
         probe.updateDisplaySleepAssertion(active: false)
-        return "{\"platform\":\"macos\",\"setupComplete\":\(setupOK),\"sleepDisabled\":\(disabled),\"keepScreenOn\":\(keepScreenOn),\"displayAssertionOk\":\(displayAssertionOK),\"heroIconOk\":\(iconOK)}"
+        let controlsExtensionOK: Bool = {
+            guard let plugInsURL = Bundle.main.builtInPlugInsURL else { return false }
+            let ext = plugInsURL.appendingPathComponent("RedEyeControls.appex")
+            let fm = FileManager.default
+            return fm.isExecutableFile(atPath: ext.appendingPathComponent("Contents/MacOS/RedEyeControls").path)
+                && fm.fileExists(atPath: ext.appendingPathComponent("Contents/Info.plist").path)
+                && fm.fileExists(atPath: ext.appendingPathComponent("Contents/Resources/Metadata.appintents/extract.actionsdata").path)
+        }()
+        return "{\"platform\":\"macos\",\"setupComplete\":\(setupOK),\"sleepDisabled\":\(disabled),\"keepScreenOn\":\(keepScreenOn),\"displayAssertionOk\":\(displayAssertionOK),\"heroIconOk\":\(iconOK),\"controlsExtensionOk\":\(controlsExtensionOK)}"
     }
 
     /// Prompts via native macOS administrator dialog once to install a tightly scoped sudoers rule.

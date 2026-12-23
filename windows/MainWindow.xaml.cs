@@ -48,6 +48,8 @@ public partial class MainWindow : Window
         ToggleButton.IsEnabled = !isBusy;
         MugButton.IsEnabled = !isBusy;
         ToggleTrack.Opacity = isBusy ? 0.65 : 1.0;
+        TaskbarToggleButton.Description = isAwake ? "Allow Sleep" : "Keep Awake";
+        TaskbarToggleButton.IsEnabled = !isBusy;
 
         if (isAwake)
         {
@@ -148,5 +150,10 @@ public partial class MainWindow : Window
     private void KeepScreenOnButton_Click(object sender, RoutedEventArgs e)
     {
         _onToggleKeepScreenOn();
+    }
+
+    private void TaskbarToggleButton_Click(object? sender, EventArgs e)
+    {
+        _onToggle();
     }
 }

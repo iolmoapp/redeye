@@ -1,14 +1,28 @@
 import AppKit
 import SwiftUI
+import WidgetKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private static let showDashboardNotification = Notification.Name("com.iolmoapp.redeye.showDashboard")
+    private static let controlSetOnNotification = Notification.Name("com.iolmoapp.redeye.control.setOn")
+    private static let controlSetOffNotification = Notification.Name("com.iolmoapp.redeye.control.setOff")
+    private static let controlToggleNotification = Notification.Name("com.iolmoapp.redeye.control.toggle")
+    private static let controlKind = "com.iolmoapp.redeye.control.awake"
+    private static let widgetKind = "com.iolmoapp.redeye.widget.awake"
+
+    private enum PendingControlAction {
+        case set(Bool)
+        case toggle
+    }
 
     private var statusItem: NSStatusItem!
     private var dashboardWindow: NSWindow?
     private let controller = SleepController()
     private let state = AppState()
     private var pollTimer: Timer?
+    private var suppressInitialDashboard = false
+    private var didFinishLaunching = false
+    private var pendingControlAction: PendingControlAction?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Single-instance guard: notify existing instance to show its dashboard and exit
@@ -36,6 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.autosaveName = "RedEyeStatusItem"
+        statusItem.isVisible = true
         if let button = statusItem.button {
             button.target = self
             button.action = #selector(handleStatusClick(_:))
@@ -43,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
 
         updateStatusIcon()
+        didFinishLaunching = true
         refreshAllState()
 
         let timer = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in
@@ -59,22 +76,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             object: nil
         )
 
-        DistributedNotificationCenter.default().addObserver(
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(
             self,
             selector: #selector(openDashboard),
             name: Self.showDashboardNotification,
             object: nil
         )
+        dnc.addObserver(
+            self,
+            selector: #selector(handleControlSetOn),
+            name: Self.controlSetOnNotification,
+            object: nil
+        )
+        dnc.addObserver(
+            self,
+            selector: #selector(handleControlSetOff),
+            name: Self.controlSetOffNotification,
+            object: nil
+        )
+        dnc.addObserver(
+            self,
+            selector: #selector(handleControlToggle),
+            name: Self.controlToggleNotification,
+            object: nil
+        )
 
-        // Open dashboard when launched interactively by the user; stay silent in menu bar on login
-        let isBackgroundLaunch = CommandLine.arguments.contains("--background")
+        // Open dashboard when launched interactively by the user; stay silent on login or widget URL wakeup
+        let isBackgroundLaunch = CommandLine.arguments.contains("--background") || suppressInitialDashboard
         if !isBackgroundLaunch {
             openDashboard()
+        }
+        reloadSystemWidgets()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard url.scheme?.lowercased() == "redeye" else { continue }
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let queryItems = components?.queryItems ?? []
+            let background = queryItems.first(where: { $0.name == "background" })?.value == "1"
+            if background {
+                suppressInitialDashboard = true
+            }
+
+            let host = (url.host ?? "").lowercased()
+            let action: PendingControlAction?
+            if host == "set" {
+                let awakeVal = queryItems.first(where: { $0.name == "awake" })?.value
+                if awakeVal == "1" || awakeVal?.lowercased() == "true" {
+                    action = .set(true)
+                } else if awakeVal == "0" || awakeVal?.lowercased() == "false" {
+                    action = .set(false)
+                } else {
+                    action = nil
+                }
+            } else if host == "toggle" {
+                action = .toggle
+            } else {
+                action = nil
+            }
+
+            if let action {
+                if didFinishLaunching && !state.isCheckingInitial {
+                    executeControlAction(action)
+                } else {
+                    pendingControlAction = action
+                }
+            } else if !background {
+                openDashboard()
+            }
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         controller.updateDisplaySleepAssertion(active: false)
+        reloadSystemWidgets()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -125,7 +202,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
+    @objc private func handleControlSetOn() {
+        applySleepTarget(true)
+    }
+
+    @objc private func handleControlSetOff() {
+        applySleepTarget(false)
+    }
+
+    @objc private func handleControlToggle() {
+        toggleSleep()
+    }
+
+    private func executeControlAction(_ action: PendingControlAction) {
+        switch action {
+        case .set(let target):
+            applySleepTarget(target)
+        case .toggle:
+            toggleSleep()
+        }
+    }
+
     @objc private func toggleSleep() {
+        applySleepTarget(!state.isSleepDisabled)
+    }
+
+    private func applySleepTarget(_ target: Bool) {
         guard !state.isBusy else { return }
         if !state.isSetupComplete {
             openDashboard()
@@ -134,7 +236,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         state.isBusy = true
         state.errorMessage = nil
-        let target = !state.isSleepDisabled
 
         controller.setSleepDisabled(target) { [weak self] result in
             DispatchQueue.main.async {
@@ -145,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     self.state.isSleepDisabled = actual
                     self.syncDisplayAssertion()
                     self.updateStatusIcon()
+                    self.reloadSystemWidgets()
                 case .failure(let error):
                     self.state.errorMessage = error.localizedDescription
                     self.refreshAllState()
@@ -153,6 +255,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     }
                 }
             }
+        }
+    }
+
+    private func reloadSystemWidgets() {
+        WidgetCenter.shared.reloadTimelines(ofKind: Self.widgetKind)
+        if #available(macOS 26.0, *) {
+            ControlCenter.shared.reloadControls(ofKind: Self.controlKind)
         }
     }
 
@@ -198,6 +307,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 self.state.isSleepDisabled = disabled
                 self.syncDisplayAssertion()
                 self.updateStatusIcon()
+                self.reloadSystemWidgets()
+                if let pending = self.pendingControlAction {
+                    self.pendingControlAction = nil
+                    self.executeControlAction(pending)
+                }
             }
         }
     }
@@ -211,6 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     self.state.isSleepDisabled = disabled
                     self.syncDisplayAssertion()
                     self.updateStatusIcon()
+                    self.reloadSystemWidgets()
                 }
             }
         }
