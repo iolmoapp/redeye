@@ -23,6 +23,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowPowerManager
+import java.time.Duration
 import java.util.concurrent.Executor
 
 @RunWith(RobolectricTestRunner::class)
@@ -39,7 +40,7 @@ class RedEyeAndroidTest {
         app = RuntimeEnvironment.getApplication()
         RedEyeState.resetForTest()
         RedEyeState.setTileAdded(app, false)
-        RedEyeState.setScreenOffTileAdded(app, false)
+        RedEyeState.setKeepScreenOn(app, false)
         ShadowPowerManager.reset()
         fakeService = FakeRemoteShizukuService()
         fakeBackend = FakeShizukuBackend(fakeService)
@@ -68,6 +69,7 @@ class RedEyeAndroidTest {
         assertTrue("Expected Power-key EVIOCGRAB active", RedEyeState.isPowerKeyGrabbed)
         assertFalse("Normal start should not blank display", RedEyeState.isDisplayBlanked)
         assertEquals(listOf(app.packageName), fakeService.disableDozeCalls)
+        assertEquals(listOf(false), fakeService.keepScreenOnCalls)
         assertEquals(1, fakeService.startPowerKeyGrabCalls)
         assertEquals(1, fakeService.startVolumeMonitorCalls)
         assertNotNull("Expected client token registered for DeathRecipient", fakeService.registeredToken)
@@ -98,6 +100,92 @@ class RedEyeAndroidTest {
         assertEquals(1, fakeService.enableDozeCalls)
         assertEquals(1, fakeService.unregisterClientCalls)
         assertEquals(1, fakeBackend.unbindCount)
+    }
+
+    @Test
+    fun keepScreenOnSettingHoldsAndReleasesScreenWakeLockAndShizukuFlag() {
+        fakeBackend.binderAlive = true
+        fakeBackend.permissionGranted = true
+        RedEyeState.setKeepScreenOn(app, true)
+
+        val startIntent = Intent(app, RedEyeService::class.java).apply {
+            action = RedEyeService.ACTION_START
+        }
+        val controller = Robolectric.buildService(RedEyeService::class.java, startIntent)
+            .create()
+            .startCommand(0, 1)
+
+        assertTrue(RedEyeState.isAwake)
+        assertTrue(RedEyeState.isKeepScreenOn(app))
+        assertEquals(listOf(true), fakeService.keepScreenOnCalls)
+
+        val screenWakeLock = ShadowPowerManager.getLatestWakeLock()
+        assertNotNull("Expected SCREEN_BRIGHT_WAKE_LOCK when Keep Screen On is enabled", screenWakeLock)
+        assertEquals("RedEye:ScreenAwake", shadowOf(screenWakeLock!!).tag)
+        assertTrue("Expected screen wake lock held", screenWakeLock.isHeld)
+
+        // Turning Keep Screen On OFF mid-session releases screen wake lock while keeping CPU awake
+        RedEyeState.setKeepScreenOn(app, false)
+        controller.get().onStartCommand(
+            Intent(app, RedEyeService::class.java).apply {
+                action = RedEyeService.ACTION_UPDATE_KEEP_SCREEN_ON
+            },
+            0,
+            2
+        )
+        assertFalse("Expected screen wake lock released when Keep Screen On disabled", screenWakeLock.isHeld)
+        assertTrue("Expected RedEye to remain awake", RedEyeState.isAwake)
+        assertEquals(listOf(true, false), fakeService.keepScreenOnCalls)
+
+        // Turning Keep Screen On back ON mid-session re-acquires screen wake lock immediately
+        RedEyeState.setKeepScreenOn(app, true)
+        controller.get().onStartCommand(
+            Intent(app, RedEyeService::class.java).apply {
+                action = RedEyeService.ACTION_UPDATE_KEEP_SCREEN_ON
+            },
+            0,
+            3
+        )
+        val reacquired = ShadowPowerManager.getLatestWakeLock()!!
+        assertEquals("RedEye:ScreenAwake", shadowOf(reacquired).tag)
+        assertTrue(reacquired.isHeld)
+        assertEquals(listOf(true, false, true), fakeService.keepScreenOnCalls)
+
+        // Stopping RedEye releases everything and resets Shizuku keepScreenOn to false
+        controller.get().onStartCommand(
+            Intent(app, RedEyeService::class.java).apply { action = RedEyeService.ACTION_STOP },
+            0,
+            4
+        )
+        assertFalse(reacquired.isHeld)
+        assertEquals(listOf(true, false, true, false), fakeService.keepScreenOnCalls)
+        // Persisted user preference must remain intact after turning RedEye off
+        assertTrue(RedEyeState.isKeepScreenOn(app))
+    }
+
+    @Test
+    fun shizukuControllerAutoRebindsAfterHyperOsUserServiceDisconnect() {
+        fakeBackend.binderAlive = true
+        fakeBackend.permissionGranted = true
+
+        ShizukuController.applyAwake(app, true, keepScreenOn = true)
+        assertTrue(RedEyeState.isShizukuDozeDisabled)
+        assertEquals(1, fakeBackend.bindCount)
+        assertEquals(listOf(true), fakeService.keepScreenOnCalls)
+
+        // Simulate HyperOS 4 killing :shizuku UserService while RedEye is still ON
+        fakeBackend.dispatchDisconnected()
+        assertFalse(RedEyeState.isPowerKeyGrabbed)
+        assertFalse(RedEyeState.isShizukuDozeDisabled)
+
+        // Advance main looper past 1500ms backoff -> auto-rebinds and restores Doze + Keep Screen On
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(2000))
+        assertEquals("Expected automatic rebind after disconnect", 2, fakeBackend.bindCount)
+        assertTrue(RedEyeState.isShizukuDozeDisabled)
+        assertTrue(RedEyeState.isPowerKeyGrabbed)
+        assertEquals(listOf(true, true), fakeService.keepScreenOnCalls)
+
+        ShizukuController.applyAwake(app, false, keepScreenOn = false)
     }
 
     @Test
@@ -147,7 +235,7 @@ class RedEyeAndroidTest {
 
         val screenWakeLock = ShadowPowerManager.getLatestWakeLock()
         assertNotNull(screenWakeLock)
-        assertEquals("RedEye:ScreenOffAwake", shadowOf(screenWakeLock!!).tag)
+        assertEquals("RedEye:ScreenAwake", shadowOf(screenWakeLock!!).tag)
         assertTrue("Expected screen wake lock held while display blanked", screenWakeLock.isHeld)
 
         // Simulate hardware volume wake callback from Shizuku UserService
@@ -290,7 +378,7 @@ class RedEyeAndroidTest {
     }
 
     @Test
-    fun dashboardRequestsShizukuPermissionAndDoesNotForceScreenOn() {
+    fun dashboardRequestsShizukuPermissionAndTogglesKeepScreenOnSetting() {
         fakeBackend.binderAlive = true
         fakeBackend.permissionGranted = false
 
@@ -303,7 +391,7 @@ class RedEyeAndroidTest {
         assertEquals(View.VISIBLE, activity.shizukuButton.visibility)
         assertEquals(app.getString(R.string.shizuku_grant_button), activity.shizukuButton.text.toString())
 
-        // Grant permission via callback -> auto-whitelists RedEye and exposes Screen Off control
+        // Grant permission via callback -> auto-whitelists RedEye
         fakeBackend.permissionGranted = true
         fakeBackend.dispatchPermissionResult(
             ShizukuController.REQUEST_CODE_PERMISSION,
@@ -311,11 +399,21 @@ class RedEyeAndroidTest {
         )
 
         assertEquals(View.GONE, activity.shizukuButton.visibility)
-        assertEquals(View.VISIBLE, activity.screenOffButton.visibility)
+        assertEquals(View.GONE, activity.wakeScreenButton.visibility)
         assertEquals(app.getString(R.string.shizuku_status_adb_ready), activity.shizukuStatusText.text.toString())
         assertEquals(listOf(app.packageName), fakeService.whitelistCalls)
 
-        // Screen must still be allowed to enter standby (no FLAG_KEEP_SCREEN_ON)
+        // Secondary Keep Screen On setting defaults OFF and persists when toggled
+        assertFalse(activity.keepScreenOnSwitch.isChecked)
+        assertFalse(RedEyeState.isKeepScreenOn(app))
+        activity.keepScreenOnSwitch.performClick()
+        assertTrue(activity.keepScreenOnSwitch.isChecked)
+        assertTrue(RedEyeState.isKeepScreenOn(app))
+        activity.keepScreenOnRow.performClick()
+        assertFalse(activity.keepScreenOnSwitch.isChecked)
+        assertFalse(RedEyeState.isKeepScreenOn(app))
+
+        // Screen must still be allowed to enter standby by default (no FLAG_KEEP_SCREEN_ON)
         assertFalse(activity.toggleSwitch.isChecked)
         activity.toggleSwitch.performClick()
         val started = shadowOf(app).nextStartedService
@@ -325,6 +423,12 @@ class RedEyeAndroidTest {
         RedEyeState.setAwake(app, true)
         assertTrue(activity.toggleSwitch.isChecked)
         assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        // Toggling Keep Screen On while awake dispatches ACTION_UPDATE_KEEP_SCREEN_ON to RedEyeService
+        activity.keepScreenOnSwitch.performClick()
+        val updateIntent = shadowOf(app).nextStartedService
+        assertNotNull(updateIntent)
+        assertEquals(RedEyeService.ACTION_UPDATE_KEEP_SCREEN_ON, updateIntent.action)
 
         activity.toggleSwitch.performClick()
         val stopped = shadowOf(app).nextStoppedService
@@ -357,8 +461,13 @@ class RedEyeAndroidTest {
         assertEquals(RedEyeService::class.java.name, startedIntent.component?.className)
         assertEquals(RedEyeService.ACTION_START, startedIntent.action)
 
-        // Simulate service running, then tap tile OFF
+        // Subtitle reflects Keep Screen On when enabled
+        RedEyeState.setKeepScreenOn(app, true)
         RedEyeState.setAwake(app, true)
+        tileService.syncTile(awake = true)
+        assertEquals("Staying Awake · Screen On", tileService.qsTile.subtitle?.toString())
+
+        // Tap tile OFF
         tileService.onClick()
         assertEquals(Tile.STATE_INACTIVE, tileService.qsTile.state)
         assertEquals("Sleep Enabled", tileService.qsTile.subtitle?.toString())
@@ -369,54 +478,6 @@ class RedEyeAndroidTest {
 
         tileService.onTileRemoved()
         assertFalse(RedEyeState.isTileAdded(app))
-    }
-
-    @Test
-    fun screenOffTileServiceBlanksAndWakesScreenWithTrampolineFallback() {
-        val tileService = Robolectric.buildService(RedEyeScreenOffTileService::class.java)
-            .create()
-            .get()
-
-        tileService.onTileAdded()
-        tileService.onStartListening()
-        assertTrue(RedEyeState.isScreenOffTileAdded(app))
-        assertEquals(Tile.STATE_INACTIVE, tileService.qsTile.state)
-
-        // Tap Screen Off tile -> starts RedEyeService with ACTION_BLANK_SCREEN
-        tileService.onClick()
-        assertEquals(Tile.STATE_ACTIVE, tileService.qsTile.state)
-        val blankIntent = shadowOf(app).nextStartedService
-        assertNotNull(blankIntent)
-        assertEquals(RedEyeService.ACTION_BLANK_SCREEN, blankIntent.action)
-        assertTrue(blankIntent.getBooleanExtra(RedEyeService.EXTRA_COLLAPSE_SHADE, false))
-
-        // Tap again while blanked -> sends ACTION_WAKE_SCREEN
-        RedEyeState.setAwake(app, true)
-        RedEyeState.setDisplayBlanked(app, true)
-        tileService.onClick()
-        assertEquals(Tile.STATE_INACTIVE, tileService.qsTile.state)
-        val wakeIntent = shadowOf(app).nextStartedService
-        assertNotNull(wakeIntent)
-        assertEquals(RedEyeService.ACTION_WAKE_SCREEN, wakeIntent.action)
-
-        // Fallback trampoline when Android 14/15 blocks cold FGS start
-        RedEyeState.setDisplayBlanked(app, false)
-        val fallbackTile = Robolectric.buildService(FallbackScreenOffTileService::class.java)
-            .create()
-            .get()
-        fallbackTile.onClick()
-        assertTrue(fallbackTile.trampolineUsed)
-
-        val trampoline = Robolectric.buildActivity(
-            TileTrampolineActivity::class.java,
-            Intent(app, TileTrampolineActivity::class.java).apply {
-                putExtra(TileTrampolineActivity.EXTRA_BLANK_AFTER_START, true)
-            }
-        ).create().get()
-        assertTrue(trampoline.isFinishing)
-        val trampolineIntent = shadowOf(app).nextStartedService
-        assertNotNull(trampolineIntent)
-        assertEquals(RedEyeService.ACTION_BLANK_SCREEN, trampolineIntent.action)
     }
 
     @Test
@@ -570,22 +631,11 @@ class RedEyeAndroidTest {
         }
     }
 
-    class FallbackScreenOffTileService : RedEyeScreenOffTileService() {
-        var trampolineUsed = false
-
-        override fun blankScreenDirectly() {
-            throw IllegalStateException("Simulated Android 14/15 FGS background restriction")
-        }
-
-        override fun launchTrampoline() {
-            trampolineUsed = true
-        }
-    }
-
     private class FakeRemoteShizukuService : IRedEyeShizukuService.Stub() {
         val disableDozeCalls = mutableListOf<String>()
         val whitelistCalls = mutableListOf<String>()
         val displayPowerCalls = mutableListOf<Boolean>()
+        val keepScreenOnCalls = mutableListOf<Boolean>()
         var enableDozeCalls = 0
         var dozeDisabled = false
         var displayPowerSupported = true
@@ -670,6 +720,10 @@ class RedEyeAndroidTest {
 
         override fun getPowerKeyGrabStatus(): String =
             if (powerKeyGrabSupported) "ok:/dev/input/event1" else "err:EACCES"
+
+        override fun setKeepScreenOn(keepScreenOn: Boolean) {
+            keepScreenOnCalls.add(keepScreenOn)
+        }
     }
 
     private class FakeShizukuBackend(
@@ -682,11 +736,13 @@ class RedEyeAndroidTest {
         var permissionGranted = false
         var showRationale = false
         val requestedPermissionCodes = mutableListOf<Int>()
+        var bindCount = 0
         var unbindCount = 0
 
         private var onBinderReceived: (() -> Unit)? = null
         private var onBinderDead: (() -> Unit)? = null
         private var onPermissionResult: ((Int, Int) -> Unit)? = null
+        private var onDisconnectedCallback: (() -> Unit)? = null
 
         override fun pingBinder(): Boolean = binderAlive
         override fun isPreV11(): Boolean = preV11
@@ -715,6 +771,8 @@ class RedEyeAndroidTest {
             onConnected: (IRedEyeShizukuService) -> Unit,
             onDisconnected: () -> Unit
         ) {
+            bindCount++
+            onDisconnectedCallback = onDisconnected
             onConnected(service)
         }
 
@@ -724,6 +782,10 @@ class RedEyeAndroidTest {
 
         fun dispatchBinderReceived() {
             onBinderReceived?.invoke()
+        }
+
+        fun dispatchDisconnected() {
+            onDisconnectedCallback?.invoke()
         }
 
         fun dispatchPermissionResult(code: Int, result: Int) {

@@ -31,6 +31,7 @@ jobs:
           OUT=$(./macos/build/RedEye.app/Contents/MacOS/RedEye --check)
           echo "$OUT"
           echo "$OUT" | grep -q '"heroIconOk":true'
+          echo "$OUT" | grep -q '"displayAssertionOk":true'
       - uses: actions/upload-artifact@v7
         with:
           name: redeye-macos
@@ -135,7 +136,7 @@ jobs:
           echo "$BADGING" | grep -q "package: name='com.iolmoapp.redeye'"
           MANIFEST=$("$BUILD_TOOLS/aapt2" dump xmltree dist/RedEye-Android.apk --file AndroidManifest.xml)
           echo "$MANIFEST" | grep -q "com.iolmoapp.redeye.RedEyeTileService"
-          echo "$MANIFEST" | grep -q "com.iolmoapp.redeye.RedEyeScreenOffTileService"
+          ! echo "$MANIFEST" | grep -q "RedEyeScreenOffTileService"
           echo "$MANIFEST" | grep -q "android.service.quicksettings.action.QS_TILE"
           echo "$MANIFEST" | grep -q "android.permission.BIND_QUICK_SETTINGS_TILE"
           echo "$MANIFEST" | grep -q "android.permission.SYSTEM_ALERT_WINDOW"
@@ -174,12 +175,17 @@ jobs:
 
           Keep your Mac, Windows PC, Linux laptop, or Android device awake from a single click in your top bar, pull-down Quick Settings, or minimal toggle dashboard.
 
-          ### What's New in v1.0.6
-          - **Android Power Button → Screen-Off Awake (`EVIOCGRAB` via Shizuku):** While RedEye is ON, RedEye grabs the dedicated hardware Power-key evdev node (`pmic_pwrkey` / `qpnp_pon`) using Linux `EVIOCGRAB` inside Shizuku (UID 2000), so clicking the physical **Power button** cuts only the physical OLED panel & HWC scanout (`SurfaceControl.setDisplayPowerMode(POWER_MODE_OFF)`) instead of calling `goToSleep()` — keeping WhatsApp voice recording and all foreground apps running uninterrupted even on HyperOS.
-          - **Strict Device Safety & Kernel Auto-Release:** `PowerKeyDeviceScanner` refuses touchscreens (`xiaomi-touch` / `ABS` events), fingerprint sensors, headsets, and keyboards; `EVIOCGRAB` is automatically released by the Linux kernel on fd close or process death, released whenever the device enters real sleep (`ACTION_SCREEN_OFF`), and re-acquired on wake (`ACTION_SCREEN_ON`). Long-press Power still forwards the power menu, and shared Volume keys on PMIC nodes are forwarded cleanly via `IInputManager`.
-          - **Full Fallback Parity:** Screen Off Quick Settings tile, Notification **Screen Off** button, **Vol↑ + Vol↓** chord, any-Volume instant wake, and optional **Pocket Touch Shield** all remain active if a ROM restricts evdev grab.
-          - **Android CI verification:** Added unit tests for `PowerKeyDeviceScanner` (including rejecting Xiaomi touchscreens that advertise `0074`), 64-bit/32-bit binary `input_event` decoding, Power-key blank/wake callbacks, and `ACTION_SCREEN_OFF`/`ON` grab handoff.
-          - **Desktop platforms unchanged:** macOS, Windows, and Linux remain identical to `v1.0.5`.
+          ### What's New in v1.1
+          - **Keep Screen On Setting (All Platforms — macOS, Windows, Linux & Android):** Added a secondary **Keep Screen On** toggle in the dashboard (and desktop tray/menu bar) that keeps the display always on whenever RedEye is enabled, while preserving RedEye's default display-can-sleep behavior when off:
+            - **macOS:** Native IOKit `PreventUserIdleDisplaySleep` assertion (no extra `sudo` prompt needed).
+            - **Windows:** Win32 `ES_DISPLAY_REQUIRED` alongside `ES_SYSTEM_REQUIRED` (persisted in `state.json`, zero UAC prompts).
+            - **Linux:** GTK `GTK_APPLICATION_INHIBIT_IDLE` (GNOME / Wayland portals) + D-Bus `org.freedesktop.ScreenSaver.Inhibit` (KDE / XFCE / Cinnamon / MATE).
+            - **Android:** System-wide `SCREEN_BRIGHT_WAKE_LOCK` + Shizuku shell-domain `IPowerManager` wake lock & `userActivity` heartbeat.
+          - **Removed Android Screen Off Quick Settings Tile:** Dropped `RedEyeScreenOffTileService` and its extra dashboard button now that physical Power-button Screen-Off Awake handles blanking directly (Notification **Screen Off** and **Vol↑ + Vol↓** chord remain available as fallbacks).
+          - **HyperOS 4 / Android 16+ Hardening:**
+            - Holds shell-domain (`UID 2000`) `IPowerManager` CPU & screen wake locks plus `userActivity` pulses inside `RedEyeShizukuService` so HyperOS PowerKeeper/Millet cannot silently strip third-party app wake locks or expire screen timeouts.
+            - Added a background watchdog inside Shizuku that re-enforces `dumpsys deviceidle unforce/disable`, refreshes rolling temp-whitelists, standby buckets, and MIUI/HyperOS AppOps (`10008`/`10021`, `START_FOREGROUND`) for **both** RedEye and Shizuku, and heals dropped `EVIOCGRAB` fds.
+            - Added automatic exponential-backoff rebind in `ShizukuController` if HyperOS kills `:shizuku` mid-session, plus resilient `SurfaceControl` → `DisplayControl` token fallback for Android 16/17.
 
           ### Downloads
           - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)

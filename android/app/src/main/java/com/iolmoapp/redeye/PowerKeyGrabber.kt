@@ -200,9 +200,11 @@ internal class PowerKeyGrabber(
                     break
                 }
 
+                var deadFdCount = 0
                 for (i in eventFds.indices) {
                     val revents = pollFds[i].revents.toInt()
                     if ((revents and (OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL)) != 0) {
+                        deadFdCount++
                         continue
                     }
                     if ((revents and OsConstants.POLLIN) == 0) continue
@@ -280,6 +282,10 @@ internal class PowerKeyGrabber(
                             }
                         }
                     }
+                }
+                if (deadFdCount >= eventFds.size) {
+                    statusDetail = "fd_closed"
+                    break
                 }
             }
         } finally {

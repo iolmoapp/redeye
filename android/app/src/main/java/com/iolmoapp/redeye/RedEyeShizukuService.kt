@@ -8,22 +8,30 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.system.exitProcess
 
 /**
  * Privileged Shizuku UserService running under ADB (UID 2000) or Root (UID 0).
  * - Disables Android Doze / Device Idle while RedEye is active and restores it on turn-off.
+ * - Holds shell-domain IPowerManager wake locks + periodic HyperOS 4 watchdog so aggressive OEM
+ *   daemons (PowerKeeper / Millet) cannot re-enable Doze, freeze RedEye/Shizuku, or expire screen
+ *   timeouts behind RedEye's back.
  * - Controls physical display power mode (POWER_MODE_OFF / NORMAL) without sleeping Android.
  * - Grabs dedicated hardware Power-key evdev node via Linux EVIOCGRAB so clicking Power toggles
- *   hardware display power directly instead of putting foreground apps to sleep (kernel auto-ungrabs on close/death).
+ *   hardware display power directly instead of putting foreground apps to sleep.
  * - Streams hardware Volume key events via `getevent` as backup blank/wake triggers.
- * - Monitors client process death via IBinder.DeathRecipient to guarantee display/Power/Doze recovery.
+ * - Monitors client process death via IBinder.DeathRecipient to guarantee full recovery.
  */
 class RedEyeShizukuService : IRedEyeShizukuService.Stub {
 
     private val clientLock = Any()
+    private val awakeActive = AtomicBoolean(false)
     private val displayBlanked = AtomicBoolean(false)
+    private val keepScreenOn = AtomicBoolean(false)
     private val dozeDisabledByUs = AtomicBoolean(false)
+    private val powerKeyGrabDesired = AtomicBoolean(false)
+    private val protectedPackage = AtomicReference<String?>(null)
 
     private var clientToken: IBinder? = null
     private var clientCallback: IRedEyeShizukuCallback? = null
@@ -32,6 +40,10 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
     private var monitorThread: Thread? = null
     private var monitorProcess: java.lang.Process? = null
     private val monitorRunning = AtomicBoolean(false)
+
+    private val watchdogLock = Any()
+    private var watchdogThread: Thread? = null
+    private val watchdogRunning = AtomicBoolean(false)
 
     private val powerKeyGrabber = PowerKeyGrabber(
         isDisplayBlanked = { displayBlanked.get() },
@@ -56,10 +68,15 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
     )
 
     private val clientDeathRecipient = IBinder.DeathRecipient {
-        // App process crashed or was killed by OEM battery manager (e.g. HyperOS):
-        // release Power-key grab immediately and restore display power + Doze.
+        // App process crashed or was killed by OEM battery manager (e.g. HyperOS 4):
+        // release Power-key grab + shell wake locks immediately and restore display power + Doze.
+        awakeActive.set(false)
+        keepScreenOn.set(false)
+        powerKeyGrabDesired.set(false)
+        stopWatchdogInternal()
         powerKeyGrabber.stop()
         stopVolumeKeyMonitorInternal()
+        ShizukuPowerBridge.releaseAll()
         if (displayBlanked.getAndSet(false)) {
             runCatching {
                 DisplayPowerBridge.setDisplayPower(true)
@@ -79,8 +96,13 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
     constructor(context: Context) : super()
 
     override fun destroy() {
+        awakeActive.set(false)
+        keepScreenOn.set(false)
+        powerKeyGrabDesired.set(false)
+        stopWatchdogInternal()
         powerKeyGrabber.stop()
         stopVolumeKeyMonitorInternal()
+        ShizukuPowerBridge.releaseAll()
         unlinkClientLocked()
         if (displayBlanked.getAndSet(false)) {
             runCatching {
@@ -102,25 +124,36 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
 
     override fun whitelistPackage(packageName: String?): Boolean {
         val pkg = sanitizePackageName(packageName) ?: return false
-        val wl = runCommand(4096, "dumpsys", "deviceidle", "whitelist", "+$pkg")
-        // Best-effort standby bucket & appops allowlist for aggressive OEM skins (e.g. HyperOS)
-        runCommand(4096, "am", "set-standby-bucket", pkg, "active")
-        runCommand(4096, "cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow")
-        runCommand(4096, "cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow")
-        runCommand(4096, "cmd", "appops", "set", pkg, "WAKE_LOCK", "allow")
-        return wl.ok && !wl.hasPermissionDenial
+        protectedPackage.set(pkg)
+        val ok = applyPackageExemptions(pkg)
+        // Also protect Shizuku itself so HyperOS 4 PowerKeeper does not kill the binder daemon mid-session.
+        applyPackageExemptions(ShizukuController.SHIZUKU_PACKAGE)
+        return ok
     }
 
     override fun disableDoze(packageName: String?): Boolean {
+        awakeActive.set(true)
         sanitizePackageName(packageName)?.let { whitelistPackage(it) }
+        ShizukuPowerBridge.acquireCpuWakeLock()
+        syncShellScreenPowerState()
+
+        runCommand(4096, "dumpsys", "deviceidle", "unforce")
         val res = runCommand(4096, "dumpsys", "deviceidle", "disable")
-        if (!res.ok || res.hasPermissionDenial) return false
-        val disabled = isDozeDisabled() || !res.output.contains("Unknown command", ignoreCase = true)
-        if (disabled) dozeDisabledByUs.set(true)
+        val disabled = res.ok && !res.hasPermissionDenial &&
+            (isDozeDisabled() || !res.output.contains("Unknown command", ignoreCase = true))
+        if (disabled) {
+            dozeDisabledByUs.set(true)
+        }
+        startWatchdogInternal()
         return disabled
     }
 
     override fun enableDoze(): Boolean {
+        awakeActive.set(false)
+        keepScreenOn.set(false)
+        powerKeyGrabDesired.set(false)
+        stopWatchdogInternal()
+        ShizukuPowerBridge.releaseAll()
         dozeDisabledByUs.set(false)
         val res = runCommand(4096, "dumpsys", "deviceidle", "enable")
         return res.ok && !res.hasPermissionDenial
@@ -139,17 +172,26 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         val ok = DisplayPowerBridge.setDisplayPower(on)
         if (ok) {
             displayBlanked.set(!on)
+            syncShellScreenPowerState()
             if (on) {
                 nudgeBrightnessForWake()
             }
         } else if (on) {
             displayBlanked.set(false)
+            syncShellScreenPowerState()
         }
         return ok
     }
 
+    override fun setKeepScreenOn(keepOn: Boolean) {
+        keepScreenOn.set(keepOn)
+        syncShellScreenPowerState()
+    }
+
     override fun notifySystemSleepReset() {
         displayBlanked.set(false)
+        powerKeyGrabDesired.set(false)
+        syncShellScreenPowerState()
     }
 
     override fun collapseStatusBar(): Boolean {
@@ -159,11 +201,16 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
 
     override fun startPowerKeyGrab(): Boolean {
         // Safety rule: never grab the hardware Power button if we cannot blank/wake the display.
-        if (!DisplayPowerBridge.isSupported()) return false
+        if (!DisplayPowerBridge.isSupported()) {
+            powerKeyGrabDesired.set(false)
+            return false
+        }
+        powerKeyGrabDesired.set(true)
         return powerKeyGrabber.start()
     }
 
     override fun stopPowerKeyGrab() {
+        powerKeyGrabDesired.set(false)
         powerKeyGrabber.stop()
     }
 
@@ -202,6 +249,105 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         stopVolumeKeyMonitorInternal()
     }
 
+    private fun applyPackageExemptions(pkg: String): Boolean {
+        val wl = runCommand(4096, "dumpsys", "deviceidle", "whitelist", "+$pkg")
+        // Rolling temp whitelist + active/exempted standby bucket + HyperOS/MIUI AppOps exemptions.
+        runCommand(4096, "cmd", "deviceidle", "tempwhitelist", "-d", TEMP_WHITELIST_MS.toString(), pkg)
+        val exempted = runCommand(4096, "am", "set-standby-bucket", pkg, "5")
+        if (!exempted.ok || exempted.hasPermissionDenial) {
+            runCommand(4096, "am", "set-standby-bucket", pkg, "active")
+        }
+        runCommand(4096, "cmd", "activity", "set-inactive", pkg, "false")
+        runCommand(4096, "cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow")
+        runCommand(4096, "cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow")
+        runCommand(4096, "cmd", "appops", "set", pkg, "WAKE_LOCK", "allow")
+        runCommand(4096, "cmd", "appops", "set", pkg, "START_FOREGROUND", "allow")
+        // Best-effort Xiaomi MIUI/HyperOS custom AppOps (10008 = AutoStart, 10021 = BgStartActivity).
+        runCommand(4096, "cmd", "appops", "set", pkg, "10008", "allow")
+        runCommand(4096, "cmd", "appops", "set", pkg, "10021", "allow")
+        return wl.ok && !wl.hasPermissionDenial
+    }
+
+    private fun syncShellScreenPowerState() {
+        if (!awakeActive.get()) {
+            ShizukuPowerBridge.releaseScreenWakeLock()
+            return
+        }
+        val blanked = displayBlanked.get()
+        val keepOn = keepScreenOn.get()
+        if (blanked || keepOn) {
+            ShizukuPowerBridge.acquireScreenWakeLock()
+            ShizukuPowerBridge.pingUserActivity(noChangeLights = blanked)
+        } else {
+            ShizukuPowerBridge.releaseScreenWakeLock()
+        }
+    }
+
+    private fun startWatchdogInternal() {
+        synchronized(watchdogLock) {
+            if (watchdogRunning.get() && watchdogThread?.isAlive == true) return
+            watchdogRunning.set(true)
+            val thread = Thread({ runWatchdogLoop() }, "redeye-watchdog").apply {
+                isDaemon = true
+            }
+            watchdogThread = thread
+            thread.start()
+        }
+    }
+
+    private fun stopWatchdogInternal() {
+        val thread: Thread?
+        synchronized(watchdogLock) {
+            watchdogRunning.set(false)
+            thread = watchdogThread
+            watchdogThread = null
+        }
+        runCatching { thread?.interrupt() }
+    }
+
+    private fun runWatchdogLoop() {
+        var tickCount = 0
+        while (watchdogRunning.get() && awakeActive.get() && !Thread.currentThread().isInterrupted) {
+            try {
+                Thread.sleep(WATCHDOG_TICK_MS)
+            } catch (_: InterruptedException) {
+                break
+            }
+            if (!watchdogRunning.get() || !awakeActive.get()) break
+            tickCount++
+
+            // Keep shell CPU wake lock alive and pulse userActivity every 10s when screen must stay awake.
+            ShizukuPowerBridge.acquireCpuWakeLock()
+            val blanked = displayBlanked.get()
+            if (blanked || keepScreenOn.get()) {
+                ShizukuPowerBridge.acquireScreenWakeLock()
+                ShizukuPowerBridge.pingUserActivity(noChangeLights = blanked)
+            }
+
+            // Every ~30s re-enforce Doze disable, package exemptions, and dropped Power-key grab against HyperOS 4 sweeps.
+            if (tickCount % WATCHDOG_REASSERT_EVERY_TICKS == 0) {
+                if (dozeDisabledByUs.get() && !isDozeDisabled()) {
+                    runCommand(4096, "dumpsys", "deviceidle", "unforce")
+                    runCommand(4096, "dumpsys", "deviceidle", "disable")
+                }
+                protectedPackage.get()?.let { pkg ->
+                    refreshRollingExemptions(pkg)
+                }
+                refreshRollingExemptions(ShizukuController.SHIZUKU_PACKAGE)
+
+                if (powerKeyGrabDesired.get() && !powerKeyGrabber.isActive && DisplayPowerBridge.isSupported()) {
+                    runCatching { powerKeyGrabber.start() }
+                }
+            }
+        }
+    }
+
+    private fun refreshRollingExemptions(pkg: String) {
+        runCommand(4096, "dumpsys", "deviceidle", "whitelist", "+$pkg")
+        runCommand(4096, "cmd", "deviceidle", "tempwhitelist", "-d", TEMP_WHITELIST_MS.toString(), pkg)
+        runCommand(4096, "am", "set-standby-bucket", pkg, "active")
+    }
+
     private fun runVolumeKeyMonitorLoop() {
         val detector = VolumeChordDetector()
         var proc: java.lang.Process? = null
@@ -238,7 +384,7 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
                 }
             }
         } catch (_: Exception) {
-            // Best-effort: device may restrict /dev/input under SELinux; UI/tile triggers still work.
+            // Best-effort: device may restrict /dev/input under SELinux; UI/notification triggers still work.
         } finally {
             runCatching { proc?.destroyForcibly() }
             synchronized(monitorLock) {
@@ -283,7 +429,7 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         clientCallback = null
     }
 
-    // Android 15/16 OEM displays (HyperOS/ColorOS) can leave backlight at 0 after POWER_MODE_NORMAL
+    // Android 15-17 OEM displays (HyperOS/ColorOS) can leave backlight at 0 after POWER_MODE_NORMAL
     // until a brightness recalculation triggers; shift by +/-1 and restore original value immediately.
     private fun nudgeBrightnessForWake() {
         runCatching {
@@ -306,6 +452,10 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
     }
 
     internal companion object {
+        private const val WATCHDOG_TICK_MS = 10_000L
+        private const val WATCHDOG_REASSERT_EVERY_TICKS = 3
+        private const val TEMP_WHITELIST_MS = 300_000L
+
         private val PACKAGE_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 
         fun sanitizePackageName(raw: String?): String? {

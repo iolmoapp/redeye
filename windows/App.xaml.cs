@@ -20,6 +20,7 @@ public partial class App : System.Windows.Application
     private Forms.ContextMenuStrip? _trayMenu;
     private Forms.ToolStripMenuItem? _menuStatusItem;
     private Forms.ToolStripMenuItem? _menuToggleItem;
+    private Forms.ToolStripMenuItem? _menuKeepScreenOnItem;
     private Forms.ToolStripMenuItem? _menuLoginItem;
     private Icon? _awakeIcon;
     private Icon? _normalIcon;
@@ -28,6 +29,7 @@ public partial class App : System.Windows.Application
 
     private readonly SleepController _controller = new();
     private bool _isSleepDisabled;
+    private bool _keepScreenOn;
     private bool _hasInitializedState;
     private bool _isBusy;
     private int _stateGeneration;
@@ -67,16 +69,23 @@ public partial class App : System.Windows.Application
             {
                 var (toggleOk, toggleReport) = _controller.RunToggleRoundTripTest();
 
-                // Verify WPF MainWindow ToggleButton & MugButton click handlers fire cleanly
+                // Verify WPF MainWindow ToggleButton, MugButton & KeepScreenOnButton click handlers fire cleanly
                 int clickCount = 0;
-                var testWin = new MainWindow(() => clickCount++, initialAwake: false);
+                int screenToggleCount = 0;
+                var testWin = new MainWindow(
+                    onToggle: () => clickCount++,
+                    onToggleKeepScreenOn: () => screenToggleCount++,
+                    initialAwake: false,
+                    initialKeepScreenOn: false
+                );
                 testWin.ToggleButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                 testWin.MugButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
-                testWin.UpdateState(true, false, null);
-                bool uiOk = clickCount == 2 && testWin.StatusText.Text == "Staying Awake";
+                testWin.KeepScreenOnButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                testWin.UpdateState(true, true, false, null);
+                bool uiOk = clickCount == 2 && screenToggleCount == 1 && testWin.StatusText.Text == "Staying Awake · Screen On";
                 testWin.ForceClose();
 
-                report = $"{{\"selfCheck\":{report},\"toggleTest\":{toggleReport},\"uiClicks\":{clickCount},\"uiOk\":{(uiOk ? "true" : "false")}}}";
+                report = $"{{\"selfCheck\":{report},\"toggleTest\":{toggleReport},\"uiClicks\":{clickCount},\"screenToggles\":{screenToggleCount},\"uiOk\":{(uiOk ? "true" : "false")}}}";
                 if (!string.IsNullOrEmpty(outArg)) File.WriteAllText(outArg, report);
                 Environment.Exit(toggleOk && uiOk ? 0 : 3);
                 return;
@@ -110,6 +119,7 @@ public partial class App : System.Windows.Application
             executeOnlyOnce: false
         );
 
+        _keepScreenOn = _controller.IsKeepScreenOnEnabled();
         _awakeIcon = LoadEmbeddedIcon("RedEye.tray-awake.ico");
         _normalIcon = LoadEmbeddedIcon("RedEye.tray-normal.ico");
 
@@ -150,10 +160,12 @@ public partial class App : System.Windows.Application
         {
             _dashboard = new MainWindow(
                 onToggle: ToggleSleep,
-                initialAwake: _isSleepDisabled
+                onToggleKeepScreenOn: ToggleKeepScreenOn,
+                initialAwake: _isSleepDisabled,
+                initialKeepScreenOn: _keepScreenOn
             );
         }
-        _dashboard.UpdateState(_isSleepDisabled, _isBusy, null);
+        _dashboard.UpdateState(_isSleepDisabled, _keepScreenOn, _isBusy, null);
         if (!_dashboard.IsVisible)
         {
             _dashboard.Show();
@@ -171,7 +183,7 @@ public partial class App : System.Windows.Application
         _isBusy = true;
         _stateGeneration++;
         _lastMessage = null;
-        _dashboard?.UpdateState(_isSleepDisabled, true, null);
+        _dashboard?.UpdateState(_isSleepDisabled, _keepScreenOn, true, null);
 
         bool target = !_isSleepDisabled;
         var (ok, actual, error) = await Task.Run(() => _controller.SetSleepDisabled(target));
@@ -183,15 +195,24 @@ public partial class App : System.Windows.Application
         _lastMessage = error;
 
         // Always update Win32 per-thread execution state on the persistent UI thread
-        _controller.ApplyThreadExecutionState(_isSleepDisabled);
+        _controller.ApplyThreadExecutionState(_isSleepDisabled, _keepScreenOn);
 
         UpdateTrayInPlace();
-        _dashboard?.UpdateState(_isSleepDisabled, false, _lastMessage);
+        _dashboard?.UpdateState(_isSleepDisabled, _keepScreenOn, false, _lastMessage);
         if (!ok && (_dashboard == null || !_dashboard.IsVisible))
         {
             ShowDashboard();
-            _dashboard?.UpdateState(_isSleepDisabled, false, _lastMessage);
+            _dashboard?.UpdateState(_isSleepDisabled, _keepScreenOn, false, _lastMessage);
         }
+    }
+
+    public void ToggleKeepScreenOn()
+    {
+        _keepScreenOn = !_keepScreenOn;
+        _controller.SetKeepScreenOnEnabled(_keepScreenOn);
+        _controller.ApplyThreadExecutionState(_isSleepDisabled, _keepScreenOn);
+        UpdateTrayInPlace();
+        _dashboard?.UpdateState(_isSleepDisabled, _keepScreenOn, _isBusy, _lastMessage);
     }
 
     private async void RefreshState(bool forceUpdate)
@@ -209,12 +230,12 @@ public partial class App : System.Windows.Application
         _isSleepDisabled = disabled;
 
         // Keep Win32 per-thread execution state synchronized on the UI thread
-        _controller.ApplyThreadExecutionState(_isSleepDisabled);
+        _controller.ApplyThreadExecutionState(_isSleepDisabled, _keepScreenOn);
 
         if (changed || forceUpdate)
         {
             UpdateTrayInPlace();
-            _dashboard?.UpdateState(_isSleepDisabled, _isBusy, _lastMessage);
+            _dashboard?.UpdateState(_isSleepDisabled, _keepScreenOn, _isBusy, _lastMessage);
         }
     }
 
@@ -223,6 +244,12 @@ public partial class App : System.Windows.Application
         _trayMenu = new Forms.ContextMenuStrip();
         _menuStatusItem = new Forms.ToolStripMenuItem("RedEye · Sleep Enabled") { Enabled = false };
         _menuToggleItem = new Forms.ToolStripMenuItem("Keep Awake", null, (_, _) => Dispatcher.BeginInvoke(ToggleSleep));
+        _menuKeepScreenOnItem = new Forms.ToolStripMenuItem("Keep Screen On")
+        {
+            Checked = _keepScreenOn
+        };
+        _menuKeepScreenOnItem.Click += (_, _) => Dispatcher.BeginInvoke(ToggleKeepScreenOn);
+
         _menuLoginItem = new Forms.ToolStripMenuItem("Launch at Login")
         {
             Checked = _controller.IsLaunchAtLoginEnabled()
@@ -241,6 +268,7 @@ public partial class App : System.Windows.Application
         _trayMenu.Items.Add("Open Dashboard", null, (_, _) => Dispatcher.BeginInvoke(ShowDashboard));
         _trayMenu.Items.Add(_menuToggleItem);
         _trayMenu.Items.Add(new Forms.ToolStripSeparator());
+        _trayMenu.Items.Add(_menuKeepScreenOnItem);
         _trayMenu.Items.Add(_menuLoginItem);
         _trayMenu.Items.Add(new Forms.ToolStripSeparator());
         _trayMenu.Items.Add("Quit RedEye", null, (_, _) => ShutdownApp());
@@ -251,16 +279,22 @@ public partial class App : System.Windows.Application
         if (_trayIcon == null) return;
         _trayIcon.Icon = (_isSleepDisabled ? _awakeIcon : _normalIcon) ?? SystemIcons.Application;
         _trayIcon.Text = _isSleepDisabled
-            ? "RedEye: Staying Awake (click to allow sleep)"
+            ? (_keepScreenOn ? "RedEye: Staying Awake · Screen On" : "RedEye: Staying Awake (click to allow sleep)")
             : "RedEye: Sleep Enabled (click to keep awake)";
 
         if (_menuStatusItem != null)
         {
-            _menuStatusItem.Text = _isSleepDisabled ? "RedEye · Staying Awake" : "RedEye · Sleep Enabled";
+            _menuStatusItem.Text = _isSleepDisabled
+                ? (_keepScreenOn ? "RedEye · Staying Awake (Screen On)" : "RedEye · Staying Awake")
+                : "RedEye · Sleep Enabled";
         }
         if (_menuToggleItem != null)
         {
             _menuToggleItem.Text = _isSleepDisabled ? "Allow Sleep" : "Keep Awake";
+        }
+        if (_menuKeepScreenOnItem != null)
+        {
+            _menuKeepScreenOnItem.Checked = _keepScreenOn;
         }
         if (_menuLoginItem != null)
         {
@@ -271,7 +305,7 @@ public partial class App : System.Windows.Application
     private void ShutdownApp()
     {
         _pollTimer?.Stop();
-        _controller.ApplyThreadExecutionState(false);
+        _controller.ApplyThreadExecutionState(false, false);
 
         if (_trayIcon != null)
         {

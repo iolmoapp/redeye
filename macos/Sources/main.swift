@@ -24,11 +24,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }
         }
 
+        state.keepScreenOn = controller.isKeepScreenOnEnabled()
         state.onToggleRequested = { [weak self] in
             self?.toggleSleep()
         }
         state.onSetupRequested = { [weak self] in
             self?.runSetup()
+        }
+        state.onKeepScreenOnToggled = { [weak self] enabled in
+            self?.setKeepScreenOn(enabled)
         }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -69,6 +73,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        controller.updateDisplaySleepAssertion(active: false)
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         openDashboard()
         return true
@@ -88,7 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             window.backgroundColor = NSColor(red: 0.08, green: 0.085, blue: 0.105, alpha: 1.0)
             window.appearance = NSAppearance(named: .darkAqua)
             window.delegate = self
-            window.setContentSize(NSSize(width: 310, height: 350))
+            window.setContentSize(NSSize(width: 310, height: 416))
             window.center()
             dashboardWindow = window
         }
@@ -135,6 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 switch result {
                 case .success(let actual):
                     self.state.isSleepDisabled = actual
+                    self.syncDisplayAssertion()
                     self.updateStatusIcon()
                 case .failure(let error):
                     self.state.errorMessage = error.localizedDescription
@@ -145,6 +154,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 }
             }
         }
+    }
+
+    private func setKeepScreenOn(_ enabled: Bool) {
+        controller.setKeepScreenOnEnabled(enabled)
+        state.keepScreenOn = enabled
+        syncDisplayAssertion()
+        updateStatusIcon()
+    }
+
+    private func syncDisplayAssertion() {
+        let shouldHoldDisplay = state.isSetupComplete && state.isSleepDisabled && state.keepScreenOn
+        controller.updateDisplaySleepAssertion(active: shouldHoldDisplay)
     }
 
     private func runSetup() {
@@ -175,6 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 self.state.isCheckingInitial = false
                 self.state.isSetupComplete = setupOK
                 self.state.isSleepDisabled = disabled
+                self.syncDisplayAssertion()
                 self.updateStatusIcon()
             }
         }
@@ -187,6 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 guard let self else { return }
                 if self.state.isSleepDisabled != disabled {
                     self.state.isSleepDisabled = disabled
+                    self.syncDisplayAssertion()
                     self.updateStatusIcon()
                 }
             }
@@ -213,6 +236,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         button.appearsDisabled = !active
         if !state.isSetupComplete {
             button.toolTip = "RedEye — Click to finish one-time setup"
+        } else if active && state.keepScreenOn {
+            button.toolTip = "RedEye: Staying Awake · Screen On — Click to allow sleep"
         } else if active {
             button.toolTip = "RedEye: Staying Awake (disablesleep = 1) — Click to allow sleep"
         } else {
@@ -228,7 +253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if !state.isSetupComplete {
             statusTitle = "RedEye · Setup Required"
         } else if state.isSleepDisabled {
-            statusTitle = "RedEye · Staying Awake"
+            statusTitle = state.keepScreenOn ? "RedEye · Staying Awake (Screen On)" : "RedEye · Staying Awake"
         } else {
             statusTitle = "RedEye · Sleep Enabled"
         }
@@ -251,6 +276,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         menu.addItem(.separator())
 
+        let keepScreenItem = NSMenuItem(title: "Keep Screen On", action: #selector(toggleKeepScreenOnMenu(_:)), keyEquivalent: "")
+        keepScreenItem.target = self
+        keepScreenItem.state = state.keepScreenOn ? .on : .off
+        menu.addItem(keepScreenItem)
+
         let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
         loginItem.target = self
         loginItem.state = controller.isLaunchAtLoginEnabled() ? .on : .off
@@ -264,6 +294,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
+    }
+
+    @objc private func toggleKeepScreenOnMenu(_ sender: NSMenuItem) {
+        setKeepScreenOn(!state.keepScreenOn)
     }
 
     @objc private func toggleLaunchAtLogin(_ sender: NSMenuItem) {

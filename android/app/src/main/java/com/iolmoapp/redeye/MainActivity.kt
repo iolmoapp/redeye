@@ -42,12 +42,13 @@ class MainActivity : Activity() {
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
     internal lateinit var toggleSwitch: RedEyeSwitchView
+    internal lateinit var keepScreenOnRow: LinearLayout
+    internal lateinit var keepScreenOnSwitch: RedEyeSwitchView
     internal lateinit var shizukuButton: TextView
     internal lateinit var shizukuStatusText: TextView
-    internal lateinit var screenOffButton: TextView
+    internal lateinit var wakeScreenButton: TextView
     internal lateinit var screenOffHintText: TextView
     private lateinit var tileButton: TextView
-    private lateinit var screenOffTileButton: TextView
     private lateinit var tileStatusText: TextView
     private lateinit var overlayLink: TextView
     private lateinit var batteryLink: TextView
@@ -62,6 +63,11 @@ class MainActivity : Activity() {
         applyAwakeUi(awake, animate = true)
         refreshShizukuUi()
         refreshScreenOffUi()
+    }
+
+    private val keepScreenOnListener: (Boolean) -> Unit = { keepOn ->
+        keepScreenOnSwitch.setChecked(keepOn, animate = true)
+        applyAwakeUi(RedEyeState.isAwake, animate = false)
     }
 
     private val shizukuDozeListener: (Boolean) -> Unit = {
@@ -86,6 +92,7 @@ class MainActivity : Activity() {
         setContentView(buildContentView())
         configureSystemBars()
         applyAwakeUi(RedEyeState.isAwake, animate = false)
+        keepScreenOnSwitch.setChecked(RedEyeState.isKeepScreenOn(this), animate = false)
         refreshShizukuUi()
         refreshScreenOffUi()
         refreshTileAndBatteryHints()
@@ -94,10 +101,12 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         RedEyeState.addListener(stateListener)
+        RedEyeState.addKeepScreenOnListener(keepScreenOnListener)
         RedEyeState.addShizukuListener(shizukuDozeListener)
         RedEyeState.addDisplayBlankListener(displayBlankListener)
         ShizukuController.addStatusListener(shizukuStatusListener)
         applyAwakeUi(RedEyeState.isAwake, animate = false)
+        keepScreenOnSwitch.setChecked(RedEyeState.isKeepScreenOn(this), animate = false)
         refreshShizukuUi()
         refreshScreenOffUi()
         refreshTileAndBatteryHints()
@@ -111,6 +120,7 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         RedEyeState.removeListener(stateListener)
+        RedEyeState.removeKeepScreenOnListener(keepScreenOnListener)
         RedEyeState.removeShizukuListener(shizukuDozeListener)
         RedEyeState.removeDisplayBlankListener(displayBlankListener)
         ShizukuController.removeStatusListener(shizukuStatusListener)
@@ -180,7 +190,7 @@ class MainActivity : Activity() {
         }
 
         // Hero Mug matching desktop rounded tile + rim border
-        val mugSize = dp(140)
+        val mugSize = dp(136)
         mugFrame = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
@@ -253,6 +263,64 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(dp(112), dp(56)).apply { topMargin = dp(24) }
         )
 
+        // Secondary Setting: Keep Screen On while RedEye is enabled
+        keepScreenOnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(14), dp(12))
+            background = createSettingCardBackground()
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { toggleKeepScreenOnSetting() }
+        }
+        val keepScreenTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val keepScreenTitle = TextView(this).apply {
+            text = getString(R.string.keep_screen_on_title)
+            setTextColor(Color.argb(235, 255, 255, 255))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val keepScreenSub = TextView(this).apply {
+            text = getString(R.string.keep_screen_on_subtitle)
+            setTextColor(Color.argb(128, 255, 255, 255))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        }
+        keepScreenTextCol.addView(keepScreenTitle)
+        keepScreenTextCol.addView(
+            keepScreenSub,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2) }
+        )
+        keepScreenOnRow.addView(
+            keepScreenTextCol,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(12)
+            }
+        )
+        keepScreenOnSwitch = RedEyeSwitchView(
+            context = this,
+            widthDp = 50f,
+            heightDp = 28f,
+            a11yEnableRes = R.string.a11y_enable_keep_screen_on,
+            a11yDisableRes = R.string.a11y_disable_keep_screen_on
+        ).apply {
+            onToggle = { toggleKeepScreenOnSetting() }
+        }
+        keepScreenOnRow.addView(
+            keepScreenOnSwitch,
+            LinearLayout.LayoutParams(dp(50), dp(28))
+        )
+        centerCol.addView(
+            keepScreenOnRow,
+            LinearLayout.LayoutParams(dp(300), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(22)
+            }
+        )
+
         // Shizuku ADB permission / status control
         shizukuButton = TextView(this).apply {
             setTextColor(Color.rgb(255, 196, 102))
@@ -270,7 +338,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(24) }
+            ).apply { topMargin = dp(20) }
         )
 
         shizukuStatusText = TextView(this).apply {
@@ -283,12 +351,12 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) }
+            ).apply { topMargin = dp(12) }
         )
 
-        // Hardware Screen-Off Keep-Alive action button (visible once Shizuku or overlay is granted)
-        screenOffButton = TextView(this).apply {
-            text = getString(R.string.screen_off_button)
+        // Safety fallback wake button shown only while display is actively blanked
+        wakeScreenButton = TextView(this).apply {
+            text = getString(R.string.wake_screen_button)
             setTextColor(Color.rgb(255, 196, 102))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -298,14 +366,14 @@ class MainActivity : Activity() {
             isClickable = true
             isFocusable = true
             visibility = View.GONE
-            setOnClickListener { handleScreenOffButtonClick() }
+            setOnClickListener { RedEyeService.wakeScreen(this@MainActivity) }
         }
         centerCol.addView(
-            screenOffButton,
+            wakeScreenButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(16) }
+            ).apply { topMargin = dp(12) }
         )
 
         screenOffHintText = TextView(this).apply {
@@ -320,7 +388,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+            ).apply { topMargin = dp(6) }
         )
 
         // Quick Settings Tile 1-tap setup button (hides once added)
@@ -341,29 +409,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(14) }
-        )
-
-        // Dedicated Screen Off Quick Settings Tile button (visible when Shizuku granted & not added)
-        screenOffTileButton = TextView(this).apply {
-            text = getString(R.string.add_screen_off_tile_button)
-            setTextColor(Color.argb(200, 255, 255, 255))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            gravity = Gravity.CENTER
-            setPadding(dp(18), dp(10), dp(18), dp(10))
-            background = createPillBackground(highlight = false)
-            isClickable = true
-            isFocusable = true
-            visibility = View.GONE
-            setOnClickListener { requestAddScreenOffQuickSettingsTile() }
-        }
-        centerCol.addView(
-            screenOffTileButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) }
+            ).apply { topMargin = dp(16) }
         )
 
         tileStatusText = TextView(this).apply {
@@ -432,6 +478,21 @@ class MainActivity : Activity() {
         return root
     }
 
+    private fun toggleKeepScreenOnSetting() {
+        val next = !RedEyeState.isKeepScreenOn(this)
+        RedEyeService.setKeepScreenOn(this, next)
+        keepScreenOnSwitch.setChecked(next, animate = true)
+        applyAwakeUi(RedEyeState.isAwake, animate = false)
+    }
+
+    private fun createSettingCardBackground(): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(16).toFloat()
+            setColor(Color.argb(14, 255, 255, 255))
+            setStroke(dp(1), Color.argb(26, 255, 255, 255))
+        }
+
     private fun createPillBackground(highlight: Boolean): GradientDrawable =
         GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -450,7 +511,14 @@ class MainActivity : Activity() {
         ambientBg.setAwake(awake, animate)
 
         val amber = Color.rgb(255, 171, 46)
-        statusLabel.text = getString(if (awake) R.string.status_awake else R.string.status_sleep)
+        val keepScreenOn = RedEyeState.isKeepScreenOn(this)
+        statusLabel.text = getString(
+            when {
+                awake && keepScreenOn -> R.string.status_awake_screen_on
+                awake -> R.string.status_awake
+                else -> R.string.status_sleep
+            }
+        )
         statusLabel.setTextColor(if (awake) amber else Color.argb(140, 255, 255, 255))
 
         statusDot.background = GradientDrawable().apply {
@@ -480,26 +548,11 @@ class MainActivity : Activity() {
 
     private fun refreshScreenOffUi() {
         val shizukuGranted = ShizukuController.getStatus(this) == ShizukuStatus.GRANTED
-        val hasOverlay = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
-        val canBlank = shizukuGranted || hasOverlay
-        val blanked = RedEyeState.isDisplayBlanked
-
-        screenOffButton.visibility = if (canBlank) View.VISIBLE else View.GONE
-        screenOffButton.text = getString(
-            if (blanked) R.string.wake_screen_button else R.string.screen_off_button
-        )
+        wakeScreenButton.visibility = if (RedEyeState.isDisplayBlanked) View.VISIBLE else View.GONE
         screenOffHintText.text = getString(
             if (RedEyeState.isPowerKeyGrabbed) R.string.screen_off_hint_power else R.string.screen_off_hint
         )
         screenOffHintText.visibility = if (shizukuGranted) View.VISIBLE else View.GONE
-    }
-
-    private fun handleScreenOffButtonClick() {
-        if (RedEyeState.isDisplayBlanked) {
-            RedEyeService.wakeScreen(this)
-        } else {
-            RedEyeService.blankScreen(this, collapseShade = false, delayMs = 250L)
-        }
     }
 
     private fun refreshShizukuUi() {
@@ -615,7 +668,6 @@ class MainActivity : Activity() {
 
     private fun refreshTileAndBatteryHints() {
         val tileAdded = RedEyeState.isTileAdded(this)
-        val screenOffTileAdded = RedEyeState.isScreenOffTileAdded(this)
         val shizukuGranted = ShizukuController.getStatus(this) == ShizukuStatus.GRANTED
 
         if (tileAdded) {
@@ -626,9 +678,6 @@ class MainActivity : Activity() {
             tileButton.visibility = View.VISIBLE
             tileStatusText.visibility = View.GONE
         }
-
-        screenOffTileButton.visibility =
-            if (shizukuGranted && !screenOffTileAdded) View.VISIBLE else View.GONE
 
         val hasOverlay = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
         overlayLink.visibility = if (shizukuGranted && !hasOverlay) View.VISIBLE else View.GONE
@@ -651,33 +700,6 @@ class MainActivity : Activity() {
                     StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED,
                     StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED -> {
                         RedEyeState.setTileAdded(this, true)
-                        refreshTileAndBatteryHints()
-                    }
-                    else -> {
-                        tileStatusText.text = getString(R.string.tile_manual_hint)
-                        tileStatusText.visibility = View.VISIBLE
-                    }
-                }
-            }
-        } else {
-            tileStatusText.text = getString(R.string.tile_manual_hint)
-            tileStatusText.visibility = View.VISIBLE
-        }
-    }
-
-    private fun requestAddScreenOffQuickSettingsTile() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val sbm = getSystemService(StatusBarManager::class.java) ?: return
-            sbm.requestAddTileService(
-                ComponentName(this, RedEyeScreenOffTileService::class.java),
-                getString(R.string.tile_screen_off_label),
-                Icon.createWithResource(this, R.drawable.ic_tile_screen_off),
-                mainExecutor
-            ) { resultCode ->
-                when (resultCode) {
-                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED,
-                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED -> {
-                        RedEyeState.setScreenOffTileAdded(this, true)
                         refreshTileAndBatteryHints()
                     }
                     else -> {

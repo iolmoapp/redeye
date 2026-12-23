@@ -22,6 +22,7 @@ typedef struct {
     GtkWidget *mug_image;
     GtkWidget *status_label;
     GtkWidget *toggle_switch;
+    GtkWidget *keep_screen_on_switch;
     GtkWidget *error_label;
     GtkWidget *setup_button;
     GtkWidget *setup_error_label;
@@ -29,6 +30,7 @@ typedef struct {
     AppIndicator *indicator;
     GtkWidget *menu_status_item;
     GtkWidget *menu_toggle_item;
+    GtkWidget *menu_keep_screen_on_item;
     GtkWidget *menu_autostart_item;
 
     char systemctl_path[256];
@@ -37,10 +39,15 @@ typedef struct {
 
     bool setup_complete;
     bool is_awake;
+    bool keep_screen_on;
     bool is_busy;
     bool updating_switch;
+    bool updating_keep_screen_on;
     GPid inhibit_pid;
     guint inhibit_watch_id;
+    guint gtk_idle_cookie;
+    guint32 fdo_screensaver_cookie;
+    GDBusConnection *session_bus;
     int gui_test_exit;
 } RedEyeApp;
 
@@ -77,6 +84,51 @@ static void detect_paths(void) {
         return;
     }
     snprintf(G.icon_dir, sizeof(G.icon_dir), "/usr/share/redeye/icons");
+}
+
+static void get_settings_path(char *buf, size_t sz) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg) {
+        snprintf(buf, sz, "%s/redeye/settings", xdg);
+        return;
+    }
+    const char *home = getenv("HOME");
+    snprintf(buf, sz, "%s/.config/redeye/settings", home ? home : "/tmp");
+}
+
+static bool load_keep_screen_on(void) {
+    char path[512];
+    get_settings_path(path, sizeof(path));
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+
+    bool keep = false;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "keep_screen_on=", 15) == 0) {
+            keep = (line[15] == '1' || strncmp(line + 15, "true", 4) == 0);
+            break;
+        }
+    }
+    fclose(f);
+    return keep;
+}
+
+static void save_keep_screen_on(bool enabled) {
+    char path[512];
+    get_settings_path(path, sizeof(path));
+
+    char *dir = g_path_get_dirname(path);
+    if (dir) {
+        g_mkdir_with_parents(dir, 0755);
+        g_free(dir);
+    }
+
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "keep_screen_on=%d\n", enabled ? 1 : 0);
+        fclose(f);
+    }
 }
 
 static bool run_cmd_status(char *const argv[], char *stdout_buf, size_t stdout_sz) {
@@ -135,6 +187,76 @@ static bool read_sleep_disabled(void) {
     char *argv[] = { G.systemctl_path, "is-enabled", "sleep.target", NULL };
     run_cmd_status(argv, out, sizeof(out));
     return strncmp(out, "masked", 6) == 0;
+}
+
+static void start_display_inhibitor(void) {
+    // GTK idle inhibit covers GNOME SessionManager and XDG Desktop Portal (Wayland/X11).
+    if (G.gtk_idle_cookie == 0 && G.app) {
+        G.gtk_idle_cookie = gtk_application_inhibit(
+            G.app,
+            NULL,
+            GTK_APPLICATION_INHIBIT_IDLE,
+            "Keep screen on while RedEye is active"
+        );
+    }
+
+    // org.freedesktop.ScreenSaver covers KDE Plasma, XFCE, Cinnamon, MATE, and LXQt.
+    if (G.fdo_screensaver_cookie == 0) {
+        if (!G.session_bus) {
+            G.session_bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+        }
+        if (G.session_bus) {
+            GVariant *res = g_dbus_connection_call_sync(
+                G.session_bus,
+                "org.freedesktop.ScreenSaver",
+                "/org/freedesktop/ScreenSaver",
+                "org.freedesktop.ScreenSaver",
+                "Inhibit",
+                g_variant_new("(ss)", "RedEye", "Keep screen on while RedEye is active"),
+                G_VARIANT_TYPE("(u)"),
+                G_DBUS_CALL_FLAGS_NONE,
+                1000,
+                NULL,
+                NULL
+            );
+            if (res) {
+                g_variant_get(res, "(u)", &G.fdo_screensaver_cookie);
+                g_variant_unref(res);
+            }
+        }
+    }
+}
+
+static void stop_display_inhibitor(void) {
+    if (G.gtk_idle_cookie != 0 && G.app) {
+        gtk_application_uninhibit(G.app, G.gtk_idle_cookie);
+        G.gtk_idle_cookie = 0;
+    }
+    if (G.fdo_screensaver_cookie != 0 && G.session_bus) {
+        GVariant *res = g_dbus_connection_call_sync(
+            G.session_bus,
+            "org.freedesktop.ScreenSaver",
+            "/org/freedesktop/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+            "UnInhibit",
+            g_variant_new("(u)", G.fdo_screensaver_cookie),
+            NULL,
+            G_DBUS_CALL_FLAGS_NONE,
+            1000,
+            NULL,
+            NULL
+        );
+        if (res) g_variant_unref(res);
+        G.fdo_screensaver_cookie = 0;
+    }
+}
+
+static void sync_display_inhibitor(void) {
+    if (G.setup_complete && G.is_awake && G.keep_screen_on) {
+        start_display_inhibitor();
+    } else {
+        stop_display_inhibitor();
+    }
 }
 
 static void on_inhibit_exited(GPid pid, gint status, gpointer user_data) {
@@ -272,6 +394,9 @@ static void set_autostart_enabled(bool enabled) {
 
 static void update_ui(const char *error_msg) {
     bool active = G.setup_complete && G.is_awake;
+    const char *status_text = active
+        ? (G.keep_screen_on ? "Staying Awake · Screen On" : "Staying Awake")
+        : "Sleep Enabled";
 
     if (G.indicator) {
         app_indicator_set_icon_full(
@@ -284,7 +409,9 @@ static void update_ui(const char *error_msg) {
     if (G.menu_status_item) {
         const char *label = !G.setup_complete
             ? "RedEye · Setup Required"
-            : (active ? "RedEye · Staying Awake" : "RedEye · Sleep Enabled");
+            : (active
+                ? (G.keep_screen_on ? "RedEye · Staying Awake (Screen On)" : "RedEye · Staying Awake")
+                : "RedEye · Sleep Enabled");
         gtk_menu_item_set_label(GTK_MENU_ITEM(G.menu_status_item), label);
     }
 
@@ -294,6 +421,15 @@ static void update_ui(const char *error_msg) {
             GTK_MENU_ITEM(G.menu_toggle_item),
             active ? "Allow Sleep" : "Keep Awake"
         );
+    }
+
+    if (G.menu_keep_screen_on_item) {
+        G.updating_keep_screen_on = true;
+        gtk_check_menu_item_set_active(
+            GTK_CHECK_MENU_ITEM(G.menu_keep_screen_on_item),
+            G.keep_screen_on
+        );
+        G.updating_keep_screen_on = false;
     }
 
     if (G.stack) {
@@ -317,7 +453,7 @@ static void update_ui(const char *error_msg) {
     }
 
     if (G.status_label) {
-        gtk_label_set_text(GTK_LABEL(G.status_label), active ? "Staying Awake" : "Sleep Enabled");
+        gtk_label_set_text(GTK_LABEL(G.status_label), status_text);
         GtkStyleContext *ctx = gtk_widget_get_style_context(G.status_label);
         if (active) {
             gtk_style_context_add_class(ctx, "awake-text");
@@ -331,6 +467,13 @@ static void update_ui(const char *error_msg) {
         gtk_switch_set_active(GTK_SWITCH(G.toggle_switch), active);
         gtk_switch_set_state(GTK_SWITCH(G.toggle_switch), active);
         G.updating_switch = false;
+    }
+
+    if (G.keep_screen_on_switch) {
+        G.updating_keep_screen_on = true;
+        gtk_switch_set_active(GTK_SWITCH(G.keep_screen_on_switch), G.keep_screen_on);
+        gtk_switch_set_state(GTK_SWITCH(G.keep_screen_on_switch), G.keep_screen_on);
+        G.updating_keep_screen_on = false;
     }
 
     if (G.error_label) {
@@ -347,6 +490,7 @@ static void show_dashboard(void) {
     G.setup_complete = check_setup_complete();
     G.is_awake = read_sleep_disabled();
     if (G.is_awake) start_lid_inhibitor();
+    sync_display_inhibitor();
     update_ui(NULL);
     gtk_widget_show_all(G.window);
     if (!gtk_label_get_text(GTK_LABEL(G.error_label))[0]) {
@@ -368,13 +512,28 @@ static void perform_toggle(bool target) {
     bool ok = set_sleep_disabled(target);
     G.is_awake = read_sleep_disabled();
     G.is_busy = false;
+    sync_display_inhibitor();
     update_ui(ok ? NULL : "Could not toggle sleep. Check /etc/sudoers.d/redeye-disablesleep.");
+}
+
+static void apply_keep_screen_on(bool enabled) {
+    G.keep_screen_on = enabled;
+    save_keep_screen_on(enabled);
+    sync_display_inhibitor();
+    update_ui(NULL);
 }
 
 static gboolean on_switch_state_set(GtkSwitch *sw, gboolean state, gpointer user_data) {
     (void)sw; (void)user_data;
     if (G.updating_switch) return FALSE;
     perform_toggle(state);
+    return TRUE;
+}
+
+static gboolean on_keep_screen_on_state_set(GtkSwitch *sw, gboolean state, gpointer user_data) {
+    (void)sw; (void)user_data;
+    if (G.updating_keep_screen_on) return FALSE;
+    apply_keep_screen_on(state);
     return TRUE;
 }
 
@@ -393,6 +552,7 @@ static void on_pkexec_finished(GObject *source, GAsyncResult *res, gpointer user
     if (ok && check_setup_complete()) {
         G.setup_complete = true;
         G.is_awake = read_sleep_disabled();
+        sync_display_inhibitor();
         gtk_label_set_text(GTK_LABEL(G.setup_error_label), "");
         gtk_widget_hide(G.setup_error_label);
         update_ui(NULL);
@@ -464,6 +624,12 @@ static void on_menu_toggle(GtkMenuItem *item, gpointer user_data) {
     perform_toggle(!G.is_awake);
 }
 
+static void on_menu_keep_screen_on(GtkCheckMenuItem *item, gpointer user_data) {
+    (void)user_data;
+    if (G.updating_keep_screen_on) return;
+    apply_keep_screen_on(gtk_check_menu_item_get_active(item));
+}
+
 static void on_menu_autostart(GtkCheckMenuItem *item, gpointer user_data) {
     (void)user_data;
     set_autostart_enabled(gtk_check_menu_item_get_active(item));
@@ -471,6 +637,7 @@ static void on_menu_autostart(GtkCheckMenuItem *item, gpointer user_data) {
 
 static void on_menu_quit(GtkMenuItem *item, gpointer user_data) {
     (void)item; (void)user_data;
+    stop_display_inhibitor();
     stop_lid_inhibitor(true);
     g_application_quit(G_APPLICATION(G.app));
 }
@@ -482,6 +649,7 @@ static gboolean on_poll_timer(gpointer user_data) {
         G.is_awake = awake;
         if (awake) start_lid_inhibitor();
         else stop_lid_inhibitor(false);
+        sync_display_inhibitor();
         update_ui(NULL);
     }
     return G_SOURCE_CONTINUE;
@@ -500,6 +668,11 @@ static void apply_css(void) {
         "switch { min-width: 92px; min-height: 46px; border-radius: 23px; background: #2b2e38; border: 1px solid rgba(255,255,255,0.12); }"
         "switch:checked { background: linear-gradient(90deg, #ffab2e, #f56b0f); border-color: rgba(255,255,255,0.28); }"
         "switch slider { min-width: 38px; min-height: 38px; border-radius: 19px; background: #ffffff; margin: 3px; }"
+        ".setting-card { background: rgba(255,255,255,0.055); border: 1px solid rgba(255,255,255,0.10); border-radius: 12px; padding: 10px 14px; }"
+        ".setting-title { font-size: 12.5px; font-weight: 600; color: rgba(255,255,255,0.90); }"
+        ".setting-subtitle { font-size: 10.5px; color: rgba(255,255,255,0.48); }"
+        "switch.setting-switch { min-width: 44px; min-height: 24px; border-radius: 12px; }"
+        "switch.setting-switch slider { min-width: 18px; min-height: 18px; border-radius: 9px; margin: 2px; }"
         ".setup-btn { background: linear-gradient(135deg, #ffab2e, #f56b0f); color: #140f08; font-weight: 700; border-radius: 12px; padding: 10px 18px; border: none; }";
 
     GtkCssProvider *provider = gtk_css_provider_new();
@@ -517,23 +690,23 @@ static void build_ui(void) {
 
     G.window = gtk_application_window_new(G.app);
     gtk_window_set_title(GTK_WINDOW(G.window), "RedEye");
-    gtk_window_set_default_size(GTK_WINDOW(G.window), 310, 350);
+    gtk_window_set_default_size(GTK_WINDOW(G.window), 310, 416);
     gtk_window_set_resizable(GTK_WINDOW(G.window), FALSE);
     gtk_window_set_position(GTK_WINDOW(G.window), GTK_WIN_POS_CENTER);
     g_signal_connect(G.window, "delete-event", G_CALLBACK(gtk_widget_hide_on_delete), NULL);
 
     char hero_path[900];
     snprintf(hero_path, sizeof(hero_path), "%s/mug-hero.png", G.icon_dir);
-    GdkPixbuf *raw = gdk_pixbuf_new_from_file_at_scale(hero_path, 120, 120, TRUE, NULL);
+    GdkPixbuf *raw = gdk_pixbuf_new_from_file_at_scale(hero_path, 118, 118, TRUE, NULL);
     if (raw) {
         gtk_window_set_icon(GTK_WINDOW(G.window), raw);
     }
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
-    gtk_widget_set_margin_top(root, 26);
-    gtk_widget_set_margin_bottom(root, 26);
-    gtk_widget_set_margin_start(root, 26);
-    gtk_widget_set_margin_end(root, 26);
+    gtk_widget_set_margin_top(root, 24);
+    gtk_widget_set_margin_bottom(root, 22);
+    gtk_widget_set_margin_start(root, 24);
+    gtk_widget_set_margin_end(root, 24);
     gtk_widget_set_halign(root, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(root, GTK_ALIGN_CENTER);
     gtk_container_add(GTK_CONTAINER(G.window), root);
@@ -554,7 +727,7 @@ static void build_ui(void) {
     gtk_stack_set_transition_type(GTK_STACK(G.stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
     gtk_box_pack_start(GTK_BOX(root), G.stack, FALSE, FALSE, 0);
 
-    GtkWidget *dash = gtk_box_new(GTK_ORIENTATION_VERTICAL, 16);
+    GtkWidget *dash = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_set_halign(dash, GTK_ALIGN_CENTER);
 
     G.status_label = gtk_label_new("Sleep Enabled");
@@ -565,6 +738,31 @@ static void build_ui(void) {
     gtk_widget_set_halign(G.toggle_switch, GTK_ALIGN_CENTER);
     g_signal_connect(G.toggle_switch, "state-set", G_CALLBACK(on_switch_state_set), NULL);
     gtk_box_pack_start(GTK_BOX(dash), G.toggle_switch, FALSE, FALSE, 4);
+
+    // Secondary Setting: Keep Screen On while RedEye is enabled
+    GtkWidget *setting_card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_set_size_request(setting_card, 250, -1);
+    gtk_style_context_add_class(gtk_widget_get_style_context(setting_card), "setting-card");
+
+    GtkWidget *setting_labels = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_valign(setting_labels, GTK_ALIGN_CENTER);
+    GtkWidget *setting_title = gtk_label_new("Keep Screen On");
+    gtk_widget_set_halign(setting_title, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(setting_title), "setting-title");
+    GtkWidget *setting_sub = gtk_label_new("While RedEye is on");
+    gtk_widget_set_halign(setting_sub, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(setting_sub), "setting-subtitle");
+    gtk_box_pack_start(GTK_BOX(setting_labels), setting_title, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(setting_labels), setting_sub, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(setting_card), setting_labels, TRUE, TRUE, 0);
+
+    G.keep_screen_on_switch = gtk_switch_new();
+    gtk_widget_set_valign(G.keep_screen_on_switch, GTK_ALIGN_CENTER);
+    gtk_style_context_add_class(gtk_widget_get_style_context(G.keep_screen_on_switch), "setting-switch");
+    g_signal_connect(G.keep_screen_on_switch, "state-set", G_CALLBACK(on_keep_screen_on_state_set), NULL);
+    gtk_box_pack_end(GTK_BOX(setting_card), G.keep_screen_on_switch, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(dash), setting_card, FALSE, FALSE, 4);
 
     G.error_label = gtk_label_new("");
     gtk_label_set_line_wrap(GTK_LABEL(G.error_label), TRUE);
@@ -618,6 +816,11 @@ static void build_ui(void) {
 
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
 
+    G.menu_keep_screen_on_item = gtk_check_menu_item_new_with_label("Keep Screen On");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(G.menu_keep_screen_on_item), G.keep_screen_on);
+    g_signal_connect(G.menu_keep_screen_on_item, "toggled", G_CALLBACK(on_menu_keep_screen_on), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), G.menu_keep_screen_on_item);
+
     G.menu_autostart_item = gtk_check_menu_item_new_with_label("Launch at Login");
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(G.menu_autostart_item), is_autostart_enabled());
     g_signal_connect(G.menu_autostart_item, "toggled", G_CALLBACK(on_menu_autostart), NULL);
@@ -637,6 +840,7 @@ static int run_self_check(void) {
     detect_paths();
     bool setup = check_setup_complete();
     bool awake = read_sleep_disabled();
+    bool keep_screen_on = load_keep_screen_on();
 
     char hero[900], awake_ico[900], normal_ico[900];
     snprintf(hero, sizeof(hero), "%s/mug-hero.png", G.icon_dir);
@@ -644,11 +848,12 @@ static int run_self_check(void) {
     snprintf(normal_ico, sizeof(normal_ico), "%s/tray-normal.png", G.icon_dir);
 
     bool icons_ok = access(hero, R_OK) == 0 && access(awake_ico, R_OK) == 0 && access(normal_ico, R_OK) == 0;
-    printf("{\"platform\":\"linux\",\"systemctl\":\"%s\",\"iconDir\":\"%s\",\"iconsOk\":%s,\"setupComplete\":%s,\"sleepDisabled\":%s}\n",
+    printf("{\"platform\":\"linux\",\"systemctl\":\"%s\",\"iconDir\":\"%s\",\"iconsOk\":%s,\"setupComplete\":%s,\"sleepDisabled\":%s,\"keepScreenOn\":%s}\n",
            G.systemctl_path, G.icon_dir,
            icons_ok ? "true" : "false",
            setup ? "true" : "false",
-           awake ? "true" : "false");
+           awake ? "true" : "false",
+           keep_screen_on ? "true" : "false");
     return icons_ok ? 0 : 2;
 }
 
@@ -656,16 +861,29 @@ static gboolean run_gui_test_idle(gpointer user_data) {
     (void)user_data;
 
     bool window_visible = G.window != NULL && gtk_widget_get_visible(G.window);
-    bool widgets_ok = G.mug_image != NULL && G.toggle_switch != NULL && G.status_label != NULL && G.indicator != NULL;
+    bool widgets_ok = G.mug_image != NULL && G.toggle_switch != NULL &&
+                      G.keep_screen_on_switch != NULL && G.status_label != NULL && G.indicator != NULL;
     bool initial_awake = read_sleep_disabled();
+    bool initial_keep_screen = G.keep_screen_on;
+
+    // Emit the real GtkSwitch "state-set" signal for Keep Screen On -> verify persistence + menu sync
+    gboolean handled = FALSE;
+    g_signal_emit_by_name(G.keep_screen_on_switch, "state-set", TRUE, &handled);
+    bool keep_screen_on_synced = G.keep_screen_on && load_keep_screen_on() &&
+        gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(G.menu_keep_screen_on_item));
 
     // Emit the real GtkSwitch "state-set" signal to test ON -> read -> OFF through GTK + systemctl
-    gboolean handled = FALSE;
+    handled = FALSE;
     g_signal_emit_by_name(G.toggle_switch, "state-set", TRUE, &handled);
     bool after_on_awake = G.is_awake && read_sleep_disabled();
     bool on_switch_active = gtk_switch_get_active(GTK_SWITCH(G.toggle_switch));
     char on_label[64] = {0};
     snprintf(on_label, sizeof(on_label), "%s", gtk_label_get_text(GTK_LABEL(G.status_label)));
+
+    // Restore Keep Screen On to initial value and test OFF round-trip
+    handled = FALSE;
+    g_signal_emit_by_name(G.keep_screen_on_switch, "state-set", initial_keep_screen ? TRUE : FALSE, &handled);
+    bool keep_screen_restored = (G.keep_screen_on == initial_keep_screen) && (load_keep_screen_on() == initial_keep_screen);
 
     handled = FALSE;
     g_signal_emit_by_name(G.toggle_switch, "state-set", initial_awake ? TRUE : FALSE, &handled);
@@ -674,16 +892,23 @@ static gboolean run_gui_test_idle(gpointer user_data) {
     char off_label[64] = {0};
     snprintf(off_label, sizeof(off_label), "%s", gtk_label_get_text(GTK_LABEL(G.status_label)));
 
-    bool passed = window_visible && widgets_ok && G.setup_complete &&
-                  after_on_awake && on_switch_active && strcmp(on_label, "Staying Awake") == 0 &&
-                  (after_off_awake == initial_awake) && (off_switch_active == initial_awake) &&
-                  strcmp(off_label, initial_awake ? "Staying Awake" : "Sleep Enabled") == 0;
+    const char *expected_off_label = initial_awake
+        ? (initial_keep_screen ? "Staying Awake · Screen On" : "Staying Awake")
+        : "Sleep Enabled";
 
-    printf("{\"platform\":\"linux\",\"guiTestPassed\":%s,\"windowVisible\":%s,\"widgetsOk\":%s,\"setupComplete\":%s,\"initialAwake\":%s,\"afterOnAwake\":%s,\"afterOffAwake\":%s,\"onLabel\":\"%s\",\"offLabel\":\"%s\"}\n",
+    bool passed = window_visible && widgets_ok && G.setup_complete &&
+                  keep_screen_on_synced && keep_screen_restored &&
+                  after_on_awake && on_switch_active && strcmp(on_label, "Staying Awake · Screen On") == 0 &&
+                  (after_off_awake == initial_awake) && (off_switch_active == initial_awake) &&
+                  strcmp(off_label, expected_off_label) == 0;
+
+    printf("{\"platform\":\"linux\",\"guiTestPassed\":%s,\"windowVisible\":%s,\"widgetsOk\":%s,\"setupComplete\":%s,\"keepScreenOnSynced\":%s,\"keepScreenRestored\":%s,\"initialAwake\":%s,\"afterOnAwake\":%s,\"afterOffAwake\":%s,\"onLabel\":\"%s\",\"offLabel\":\"%s\"}\n",
            passed ? "true" : "false",
            window_visible ? "true" : "false",
            widgets_ok ? "true" : "false",
            G.setup_complete ? "true" : "false",
+           keep_screen_on_synced ? "true" : "false",
+           keep_screen_restored ? "true" : "false",
            initial_awake ? "true" : "false",
            after_on_awake ? "true" : "false",
            after_off_awake ? "true" : "false",
@@ -692,6 +917,7 @@ static gboolean run_gui_test_idle(gpointer user_data) {
     fflush(stdout);
 
     G.gui_test_exit = passed ? 0 : 3;
+    stop_display_inhibitor();
     stop_lid_inhibitor(true);
     g_application_quit(G_APPLICATION(G.app));
     return G_SOURCE_REMOVE;
@@ -712,10 +938,12 @@ static int on_command_line(GApplication *application, GApplicationCommandLine *c
     if (!G.window) {
         g_application_hold(application);
         detect_paths();
+        G.keep_screen_on = load_keep_screen_on();
         build_ui();
         G.setup_complete = check_setup_complete();
         G.is_awake = read_sleep_disabled();
         if (G.is_awake) start_lid_inhibitor();
+        sync_display_inhibitor();
         update_ui(NULL);
         if (!check_gui) {
             g_timeout_add_seconds(10, on_poll_timer, NULL);
@@ -741,7 +969,9 @@ int main(int argc, char **argv) {
     G.app = gtk_application_new(APP_ID, G_APPLICATION_HANDLES_COMMAND_LINE);
     g_signal_connect(G.app, "command-line", G_CALLBACK(on_command_line), NULL);
     int status = g_application_run(G_APPLICATION(G.app), argc, argv);
+    stop_display_inhibitor();
     stop_lid_inhibitor(true);
+    g_clear_object(&G.session_bus);
     g_object_unref(G.app);
     return G.gui_test_exit != 0 ? G.gui_test_exit : status;
 }

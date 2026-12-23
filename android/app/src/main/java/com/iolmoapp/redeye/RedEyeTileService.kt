@@ -76,7 +76,13 @@ open class RedEyeTileService : TileService() {
             if (awake) R.drawable.ic_tile_awake else R.drawable.ic_tile_sleep
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val status = getString(if (awake) R.string.status_awake else R.string.status_sleep)
+            val status = getString(
+                when {
+                    awake && RedEyeState.isKeepScreenOn(this) -> R.string.status_awake_screen_on
+                    awake -> R.string.status_awake
+                    else -> R.string.status_sleep
+                }
+            )
             tile.subtitle = status
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 tile.stateDescription = status

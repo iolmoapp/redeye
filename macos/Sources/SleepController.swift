@@ -1,4 +1,5 @@
 import Foundation
+import IOKit.pwr_mgt
 
 enum SleepError: LocalizedError {
     case commandFailed(String)
@@ -17,8 +18,16 @@ enum SleepError: LocalizedError {
 final class SleepController {
     static let launchAgentLabel = "com.iolmoapp.redeye"
     static let sudoersPath = "/etc/sudoers.d/redeye-disablesleep"
+    private static let keepScreenOnDefaultsKey = "keepScreenOn"
 
     private let queue = DispatchQueue(label: "com.iolmoapp.redeye.pmset")
+    private let assertionLock = NSLock()
+    private var displayAssertionID: IOPMAssertionID = 0
+    private var hasDisplayAssertion: Bool = false
+
+    deinit {
+        updateDisplaySleepAssertion(active: false)
+    }
 
     var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -27,6 +36,44 @@ final class SleepController {
 
     func isLaunchAtLoginEnabled() -> Bool {
         FileManager.default.fileExists(atPath: launchAgentURL.path)
+    }
+
+    func isKeepScreenOnEnabled() -> Bool {
+        UserDefaults.standard.bool(forKey: Self.keepScreenOnDefaultsKey)
+    }
+
+    func setKeepScreenOnEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: Self.keepScreenOnDefaultsKey)
+    }
+
+    /// Prevents macOS idle display sleep via IOKit without requiring extra sudo permissions.
+    @discardableResult
+    func updateDisplaySleepAssertion(active: Bool) -> Bool {
+        assertionLock.lock()
+        defer { assertionLock.unlock() }
+
+        if active {
+            if hasDisplayAssertion { return true }
+            var id: IOPMAssertionID = 0
+            let status = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "RedEye Keep Screen On" as CFString,
+                &id
+            )
+            if status == kIOReturnSuccess {
+                displayAssertionID = id
+                hasDisplayAssertion = true
+                return true
+            }
+            return false
+        } else {
+            if !hasDisplayAssertion { return true }
+            IOPMAssertionRelease(displayAssertionID)
+            displayAssertionID = 0
+            hasDisplayAssertion = false
+            return true
+        }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -99,7 +146,11 @@ final class SleepController {
         let setupOK = checkSetupSync()
         let disabled = querySleepDisabledSync() ?? false
         let iconOK = Bundle.main.url(forResource: "mug-hero", withExtension: "png") != nil
-        return "{\"platform\":\"macos\",\"setupComplete\":\(setupOK),\"sleepDisabled\":\(disabled),\"heroIconOk\":\(iconOK)}"
+        let keepScreenOn = UserDefaults.standard.bool(forKey: keepScreenOnDefaultsKey)
+        let probe = SleepController()
+        let displayAssertionOK = probe.updateDisplaySleepAssertion(active: true)
+        probe.updateDisplaySleepAssertion(active: false)
+        return "{\"platform\":\"macos\",\"setupComplete\":\(setupOK),\"sleepDisabled\":\(disabled),\"keepScreenOn\":\(keepScreenOn),\"displayAssertionOk\":\(displayAssertionOK),\"heroIconOk\":\(iconOK)}"
     }
 
     /// Prompts via native macOS administrator dialog once to install a tightly scoped sudoers rule.

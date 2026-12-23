@@ -11,15 +11,19 @@ import java.util.concurrent.atomic.AtomicBoolean
 object RedEyeState {
     private const val PREFS_NAME = "redeye_prefs"
     private const val KEY_TILE_ADDED = "tile_added"
-    private const val KEY_SCREEN_OFF_TILE_ADDED = "screen_off_tile_added"
+    private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
 
     private val awakeFlag = AtomicBoolean(false)
     private val shizukuDozeDisabledFlag = AtomicBoolean(false)
     private val displayBlankedFlag = AtomicBoolean(false)
     private val powerKeyGrabbedFlag = AtomicBoolean(false)
+    private val keepScreenOnFlag = AtomicBoolean(false)
+    private val keepScreenOnLoaded = AtomicBoolean(false)
+
     private val listeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
     private val shizukuListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
     private val displayBlankListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
+    private val keepScreenOnListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     val isAwake: Boolean
@@ -33,6 +37,35 @@ object RedEyeState {
 
     val isPowerKeyGrabbed: Boolean
         get() = powerKeyGrabbedFlag.get()
+
+    fun isKeepScreenOn(context: Context): Boolean {
+        if (!keepScreenOnLoaded.get()) {
+            val saved = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_KEEP_SCREEN_ON, false)
+            keepScreenOnFlag.set(saved)
+            keepScreenOnLoaded.set(true)
+        }
+        return keepScreenOnFlag.get()
+    }
+
+    fun setKeepScreenOn(context: Context, enabled: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_KEEP_SCREEN_ON, enabled)
+            .apply()
+        keepScreenOnLoaded.set(true)
+        val changed = keepScreenOnFlag.getAndSet(enabled) != enabled
+        if (changed) {
+            dispatchOnMain {
+                for (listener in keepScreenOnListeners) {
+                    listener(enabled)
+                }
+            }
+            requestTileSync(context)
+        }
+    }
 
     fun setAwake(context: Context, awake: Boolean) {
         val changed = awakeFlag.getAndSet(awake) != awake
@@ -106,6 +139,14 @@ object RedEyeState {
         displayBlankListeners.remove(listener)
     }
 
+    fun addKeepScreenOnListener(listener: (Boolean) -> Unit) {
+        keepScreenOnListeners.add(listener)
+    }
+
+    fun removeKeepScreenOnListener(listener: (Boolean) -> Unit) {
+        keepScreenOnListeners.remove(listener)
+    }
+
     fun isTileAdded(context: Context): Boolean =
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -119,31 +160,12 @@ object RedEyeState {
             .apply()
     }
 
-    fun isScreenOffTileAdded(context: Context): Boolean =
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_SCREEN_OFF_TILE_ADDED, false)
-
-    fun setScreenOffTileAdded(context: Context, added: Boolean) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_SCREEN_OFF_TILE_ADDED, added)
-            .apply()
-    }
-
     fun requestTileSync(context: Context) {
         val appCtx = context.applicationContext
         runCatching {
             TileService.requestListeningState(
                 appCtx,
                 ComponentName(appCtx, RedEyeTileService::class.java)
-            )
-        }
-        runCatching {
-            TileService.requestListeningState(
-                appCtx,
-                ComponentName(appCtx, RedEyeScreenOffTileService::class.java)
             )
         }
     }
@@ -161,8 +183,11 @@ object RedEyeState {
         shizukuDozeDisabledFlag.set(false)
         displayBlankedFlag.set(false)
         powerKeyGrabbedFlag.set(false)
+        keepScreenOnFlag.set(false)
+        keepScreenOnLoaded.set(false)
         listeners.clear()
         shizukuListeners.clear()
         displayBlankListeners.clear()
+        keepScreenOnListeners.clear()
     }
 }

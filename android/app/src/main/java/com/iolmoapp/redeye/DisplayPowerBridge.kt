@@ -23,85 +23,81 @@ internal object DisplayPowerBridge {
     }
 
     private val setDisplayPowerModeMethod: Method? by lazy {
-        runCatching {
-            surfaceControlClass?.getMethod(
-                "setDisplayPowerMode",
-                IBinder::class.java,
-                Int::class.java
-            )
-        }.getOrNull()
+        findStaticMethod(surfaceControlClass, "setDisplayPowerMode", IBinder::class.java, Int::class.java)
     }
 
     private val scGetPhysicalDisplayIdsMethod: Method? by lazy {
-        runCatching { surfaceControlClass?.getMethod("getPhysicalDisplayIds") }.getOrNull()
+        findStaticMethod(surfaceControlClass, "getPhysicalDisplayIds")
     }
 
     private val scGetPhysicalDisplayTokenMethod: Method? by lazy {
-        runCatching {
-            surfaceControlClass?.getMethod("getPhysicalDisplayToken", Long::class.java)
-        }.getOrNull()
+        findStaticMethod(surfaceControlClass, "getPhysicalDisplayToken", Long::class.java)
     }
 
     private val scGetInternalDisplayTokenMethod: Method? by lazy {
-        runCatching { surfaceControlClass?.getMethod("getInternalDisplayToken") }.getOrNull()
+        findStaticMethod(surfaceControlClass, "getInternalDisplayToken")
     }
 
     private val scGetBuiltInDisplayMethod: Method? by lazy {
-        runCatching {
-            surfaceControlClass?.getMethod("getBuiltInDisplay", Int::class.java)
-        }.getOrNull()
+        findStaticMethod(surfaceControlClass, "getBuiltInDisplay", Int::class.java)
     }
 
-    // Android 14+ moved getPhysicalDisplayIds/Token into com.android.server.display.DisplayControl
+    // Android 14-17 moved getPhysicalDisplayIds/Token into com.android.server.display.DisplayControl
     private val displayControlClass: Class<*>? by lazy {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return@lazy null
-        runCatching {
-            val factoryClass = Class.forName("com.android.internal.os.ClassLoaderFactory")
-            val createClassLoader = factoryClass.getDeclaredMethod(
-                "createClassLoader",
-                String::class.java,
-                String::class.java,
-                String::class.java,
-                ClassLoader::class.java,
-                Int::class.java,
-                Boolean::class.java,
-                String::class.java
-            )
-            val classpath = runCatching { Os.getenv("SYSTEMSERVERCLASSPATH") }
+        val candidates = buildList {
+            runCatching { Os.getenv("SYSTEMSERVERCLASSPATH") }
                 .getOrNull()
                 ?.takeIf { it.isNotBlank() }
-                ?: "/system/framework/services.jar"
-            val cl = createClassLoader.invoke(
-                null,
-                classpath,
-                null,
-                null,
-                ClassLoader.getSystemClassLoader(),
-                0,
-                true,
-                null
-            ) as ClassLoader
+                ?.let { add(it) }
+            add("/system/framework/services.jar")
+        }.distinct()
 
-            cl.loadClass("com.android.server.display.DisplayControl").also { cls ->
-                val loadLibrary0 = Runtime::class.java.getDeclaredMethod(
-                    "loadLibrary0",
-                    Class::class.java,
+        for (classpath in candidates) {
+            val loaded = runCatching {
+                val factoryClass = Class.forName("com.android.internal.os.ClassLoaderFactory")
+                val createClassLoader = factoryClass.getDeclaredMethod(
+                    "createClassLoader",
+                    String::class.java,
+                    String::class.java,
+                    String::class.java,
+                    ClassLoader::class.java,
+                    Int::class.java,
+                    Boolean::class.java,
                     String::class.java
                 )
-                loadLibrary0.isAccessible = true
-                loadLibrary0.invoke(Runtime.getRuntime(), cls, "android_servers")
-            }
-        }.getOrNull()
+                val cl = createClassLoader.invoke(
+                    null,
+                    classpath,
+                    null,
+                    null,
+                    ClassLoader.getSystemClassLoader(),
+                    0,
+                    true,
+                    null
+                ) as ClassLoader
+
+                cl.loadClass("com.android.server.display.DisplayControl").also { cls ->
+                    val loadLibrary0 = Runtime::class.java.getDeclaredMethod(
+                        "loadLibrary0",
+                        Class::class.java,
+                        String::class.java
+                    )
+                    loadLibrary0.isAccessible = true
+                    loadLibrary0.invoke(Runtime.getRuntime(), cls, "android_servers")
+                }
+            }.getOrNull()
+            if (loaded != null) return@lazy loaded
+        }
+        null
     }
 
     private val dcGetPhysicalDisplayIdsMethod: Method? by lazy {
-        runCatching { displayControlClass?.getMethod("getPhysicalDisplayIds") }.getOrNull()
+        findStaticMethod(displayControlClass, "getPhysicalDisplayIds")
     }
 
     private val dcGetPhysicalDisplayTokenMethod: Method? by lazy {
-        runCatching {
-            displayControlClass?.getMethod("getPhysicalDisplayToken", Long::class.java)
-        }.getOrNull()
+        findStaticMethod(displayControlClass, "getPhysicalDisplayToken", Long::class.java)
     }
 
     fun isSupported(): Boolean {
@@ -127,26 +123,17 @@ internal object DisplayPowerBridge {
     }
 
     private fun resolveDisplayTokens(): List<IBinder> {
-        val tokens = mutableListOf<IBinder>()
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val useDisplayControl =
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-                    scGetPhysicalDisplayIdsMethod == null
+            // Try SurfaceControl first (Android 10-13 + OEM forks), then DisplayControl (Android 14-17).
+            val scTokens = resolveTokensFrom(scGetPhysicalDisplayIdsMethod, scGetPhysicalDisplayTokenMethod)
+            if (scTokens.isNotEmpty()) return scTokens
 
-            val idsMethod = if (useDisplayControl) dcGetPhysicalDisplayIdsMethod else scGetPhysicalDisplayIdsMethod
-            val tokenMethod = if (useDisplayControl) dcGetPhysicalDisplayTokenMethod else scGetPhysicalDisplayTokenMethod
-
-            val ids = runCatching { idsMethod?.invoke(null) as? LongArray }.getOrNull()
-            if (ids != null && tokenMethod != null) {
-                for (id in ids) {
-                    val token = runCatching { tokenMethod.invoke(null, id) as? IBinder }.getOrNull()
-                    if (token != null) tokens.add(token)
-                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val dcTokens = resolveTokensFrom(dcGetPhysicalDisplayIdsMethod, dcGetPhysicalDisplayTokenMethod)
+                if (dcTokens.isNotEmpty()) return dcTokens
             }
-            if (tokens.isNotEmpty()) return tokens
 
-            // Fallback for Android 10-13 or OEM builds retaining getInternalDisplayToken()
+            // Fallback for OEM builds retaining getInternalDisplayToken()
             val internal = runCatching { scGetInternalDisplayTokenMethod?.invoke(null) as? IBinder }.getOrNull()
             if (internal != null) return listOf(internal)
         } else {
@@ -154,6 +141,25 @@ internal object DisplayPowerBridge {
             if (builtIn != null) return listOf(builtIn)
         }
 
+        return emptyList()
+    }
+
+    private fun resolveTokensFrom(idsMethod: Method?, tokenMethod: Method?): List<IBinder> {
+        if (idsMethod == null || tokenMethod == null) return emptyList()
+        val ids = runCatching { idsMethod.invoke(null) as? LongArray }.getOrNull() ?: return emptyList()
+        val tokens = mutableListOf<IBinder>()
+        for (id in ids) {
+            val token = runCatching { tokenMethod.invoke(null, id) as? IBinder }.getOrNull()
+            if (token != null) tokens.add(token)
+        }
         return tokens
+    }
+
+    private fun findStaticMethod(cls: Class<*>?, name: String, vararg params: Class<*>): Method? {
+        if (cls == null) return null
+        return runCatching { cls.getMethod(name, *params) }.getOrNull()
+            ?: runCatching {
+                cls.getDeclaredMethod(name, *params).apply { isAccessible = true }
+            }.getOrNull()
     }
 }

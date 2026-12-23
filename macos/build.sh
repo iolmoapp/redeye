@@ -18,12 +18,12 @@ SOURCES=(
 
 echo "Compiling arm64 slice..."
 swiftc -O -target arm64-apple-macosx14.0 \
-  -framework AppKit -framework SwiftUI \
+  -framework AppKit -framework SwiftUI -framework IOKit \
   "${SOURCES[@]}" -o "$BUILD_DIR/RedEye-arm64"
 
 echo "Compiling x86_64 slice..."
 swiftc -O -target x86_64-apple-macosx14.0 \
-  -framework AppKit -framework SwiftUI \
+  -framework AppKit -framework SwiftUI -framework IOKit \
   "${SOURCES[@]}" -o "$BUILD_DIR/RedEye-x86_64"
 
 echo "Creating Universal binary..."

@@ -4,11 +4,13 @@ final class AppState: ObservableObject {
     @Published var isSetupComplete: Bool = true
     @Published var isCheckingInitial: Bool = true
     @Published var isSleepDisabled: Bool = false
+    @Published var keepScreenOn: Bool = false
     @Published var isBusy: Bool = false
     @Published var errorMessage: String? = nil
 
     var onToggleRequested: (() -> Void)?
     var onSetupRequested: (() -> Void)?
+    var onKeepScreenOnToggled: ((Bool) -> Void)?
 }
 
 struct DashboardView: View {
@@ -30,7 +32,7 @@ struct DashboardView: View {
                     (state.isSetupComplete && state.isSleepDisabled ? amberLight.opacity(0.24) : Color.white.opacity(0.04)),
                     Color.clear
                 ],
-                center: UnitPoint(x: 0.5, y: 0.34),
+                center: UnitPoint(x: 0.5, y: 0.30),
                 startRadius: 8,
                 endRadius: 175
             )
@@ -38,10 +40,10 @@ struct DashboardView: View {
             .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                Spacer(minLength: 26)
+                Spacer(minLength: 24)
 
                 MugGraphicView(isAwake: state.isSetupComplete && state.isSleepDisabled)
-                    .frame(width: 132, height: 132)
+                    .frame(width: 126, height: 126)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         if state.isSetupComplete && !state.isBusy {
@@ -69,15 +71,22 @@ struct DashboardView: View {
                         .multilineTextAlignment(.center)
                         .lineLimit(3)
                         .padding(.horizontal, 24)
-                        .padding(.top, 14)
+                        .padding(.top, 12)
                 }
 
-                Spacer(minLength: 24)
+                Spacer(minLength: 20)
             }
             .padding(.horizontal, 24)
         }
-        .frame(width: 310, height: 350)
+        .frame(width: 310, height: 416)
         .preferredColorScheme(.dark)
+    }
+
+    private var statusText: String {
+        if state.isSleepDisabled {
+            return state.keepScreenOn ? "Staying Awake · Screen On" : "Staying Awake"
+        }
+        return "Sleep Enabled"
     }
 
     private var toggleSection: some View {
@@ -93,7 +102,7 @@ struct DashboardView: View {
                         .frame(width: 7, height: 7)
                         .shadow(color: state.isSleepDisabled ? amberLight.opacity(0.8) : .clear, radius: 4)
 
-                    Text(state.isSleepDisabled ? "Staying Awake" : "Sleep Enabled")
+                    Text(statusText)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(state.isSleepDisabled ? amberLight : Color.white.opacity(0.55))
                 }
@@ -108,7 +117,47 @@ struct DashboardView: View {
             ) {
                 state.onToggleRequested?()
             }
-            .padding(.top, 4)
+            .padding(.top, 2)
+
+            keepScreenOnRow
+        }
+    }
+
+    private var keepScreenOnRow: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Keep Screen On")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.9))
+
+                Text("While RedEye is on")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.white.opacity(0.48))
+            }
+
+            Spacer(minLength: 0)
+
+            CompactToggleSwitch(
+                isOn: state.keepScreenOn,
+                amberLight: amberLight,
+                amberDeep: amberDeep
+            ) {
+                state.onKeepScreenOnToggled?(!state.keepScreenOn)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.white.opacity(0.055))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                )
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            state.onKeepScreenOnToggled?(!state.keepScreenOn)
         }
     }
 
@@ -198,6 +247,47 @@ private struct RedEyeToggleSwitch: View {
         .buttonStyle(.plain)
         .disabled(isBusy)
         .accessibilityLabel(isOn ? "Disable stay awake" : "Enable stay awake")
+    }
+}
+
+private struct CompactToggleSwitch: View {
+    let isOn: Bool
+    let amberLight: Color
+    let amberDeep: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Capsule(style: .continuous)
+                    .fill(
+                        isOn
+                            ? AnyShapeStyle(LinearGradient(colors: [amberLight, amberDeep], startPoint: .leading, endPoint: .trailing))
+                            : AnyShapeStyle(Color(red: 0.19, green: 0.20, blue: 0.25))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(
+                                isOn ? Color.white.opacity(0.25) : Color.white.opacity(0.10),
+                                lineWidth: 1
+                            )
+                    )
+
+                HStack {
+                    if isOn { Spacer(minLength: 0) }
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 18, height: 18)
+                        .shadow(color: Color.black.opacity(0.25), radius: 2, y: 1)
+                        .padding(3)
+                    if !isOn { Spacer(minLength: 0) }
+                }
+            }
+            .frame(width: 42, height: 24)
+            .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isOn)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isOn ? "Allow screen sleep when RedEye is on" : "Keep screen always on when RedEye is on")
     }
 }
 

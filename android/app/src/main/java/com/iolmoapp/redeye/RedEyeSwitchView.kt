@@ -16,11 +16,18 @@ import android.view.animation.OvershootInterpolator
 /**
  * Tactile capsule switch matching the desktop RedEye dashboard switch.
  */
-class RedEyeSwitchView(context: Context) : View(context) {
+class RedEyeSwitchView @JvmOverloads constructor(
+    context: Context,
+    widthDp: Float = 112f,
+    heightDp: Float = 56f,
+    private val a11yEnableRes: Int = R.string.a11y_enable_awake,
+    private val a11yDisableRes: Int = R.string.a11y_disable_awake
+) : View(context) {
 
     private val density = resources.displayMetrics.density
-    private val defaultWidthPx = (112f * density).toInt()
-    private val defaultHeightPx = (56f * density).toInt()
+    private val defaultWidthPx = (widthDp * density).toInt()
+    private val defaultHeightPx = (heightDp * density).toInt()
+    private val thumbPadRatio = 5f / 56f
 
     private val amberLight = Color.rgb(255, 171, 46)
     private val amberDeep = Color.rgb(245, 107, 15)
@@ -58,7 +65,7 @@ class RedEyeSwitchView(context: Context) : View(context) {
     init {
         isClickable = true
         isFocusable = true
-        contentDescription = context.getString(R.string.a11y_enable_awake)
+        contentDescription = context.getString(a11yEnableRes)
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             onToggle?.invoke()
@@ -69,7 +76,7 @@ class RedEyeSwitchView(context: Context) : View(context) {
         val target = if (checked) 1f else 0f
         isChecked = checked
         contentDescription = context.getString(
-            if (checked) R.string.a11y_disable_awake else R.string.a11y_enable_awake
+            if (checked) a11yDisableRes else a11yEnableRes
         )
 
         animator?.cancel()
@@ -125,7 +132,7 @@ class RedEyeSwitchView(context: Context) : View(context) {
         canvas.drawRoundRect(trackRect, radius, radius, borderPaint)
 
         // Sliding white circular thumb
-        val thumbPad = 5f * density
+        val thumbPad = (h * thumbPadRatio).coerceAtLeast(2.5f * density)
         val thumbRadius = (h - thumbPad * 2f) / 2f
         val startCx = thumbPad + thumbRadius
         val endCx = w - thumbPad - thumbRadius

@@ -32,11 +32,25 @@ class RedEyeService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val touchShield = PocketTouchShield()
 
+    // Re-verifies app-level wake locks periodically in case HyperOS 4 PowerKeeper strips them.
+    private val wakeLockKeepAliveRunnable = object : Runnable {
+        override fun run() {
+            if (!RedEyeState.isAwake || cleanedUp) return
+            acquireCpuWakeLock()
+            syncScreenWakeLock()
+            mainHandler.postDelayed(this, WAKELOCK_REFRESH_MS)
+        }
+    }
+
     private val shizukuDozeListener: (Boolean) -> Unit = {
         refreshNotificationIfAwake()
     }
 
     private val displayBlankListener: (Boolean) -> Unit = {
+        refreshNotificationIfAwake()
+    }
+
+    private val keepScreenOnListener: (Boolean) -> Unit = {
         refreshNotificationIfAwake()
     }
 
@@ -78,6 +92,9 @@ class RedEyeService : Service() {
                     } else if (RedEyeState.isPowerKeyGrabbed) {
                         ShizukuController.setPowerKeyGrabEnabled(this@RedEyeService, false)
                     }
+                    if (RedEyeState.isAwake && !cleanedUp) {
+                        acquireCpuWakeLock()
+                    }
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     if (needsWakeRestoreOnScreenOn) {
@@ -85,6 +102,8 @@ class RedEyeService : Service() {
                         ShizukuController.setDisplayPower(this@RedEyeService, true)
                     }
                     if (RedEyeState.isAwake && !cleanedUp) {
+                        acquireCpuWakeLock()
+                        syncScreenWakeLock()
                         ShizukuController.setPowerKeyGrabEnabled(this@RedEyeService, true)
                     }
                 }
@@ -106,6 +125,7 @@ class RedEyeService : Service() {
         ShizukuController.setHardwareKeyListener(hardwareKeyListener)
         RedEyeState.addShizukuListener(shizukuDozeListener)
         RedEyeState.addDisplayBlankListener(displayBlankListener)
+        RedEyeState.addKeepScreenOnListener(keepScreenOnListener)
         registerSystemEventReceiver()
     }
 
@@ -121,9 +141,21 @@ class RedEyeService : Service() {
                 exitDisplayBlankMode(restoreHardware = true)
                 return if (RedEyeState.isAwake) START_STICKY else START_NOT_STICKY
             }
+            ACTION_UPDATE_KEEP_SCREEN_ON -> {
+                if (!RedEyeState.isAwake || cleanedUp) return START_NOT_STICKY
+                val keepOn = RedEyeState.isKeepScreenOn(this)
+                if (keepOn && RedEyeState.isDisplayBlanked) {
+                    exitDisplayBlankMode(restoreHardware = true)
+                }
+                syncScreenWakeLock()
+                ShizukuController.setKeepScreenOn(this, keepOn)
+                refreshNotificationIfAwake()
+                return START_STICKY
+            }
         }
 
         val wasAwake = RedEyeState.isAwake && !cleanedUp
+        val keepScreenOn = RedEyeState.isKeepScreenOn(this)
         cleanedUp = false
         ensureNotificationChannel()
         val notification = buildNotification()
@@ -140,8 +172,12 @@ class RedEyeService : Service() {
 
         acquireCpuWakeLock()
         RedEyeState.setAwake(this, true)
+        syncScreenWakeLock()
+        scheduleWakeLockKeepAlive()
         if (!wasAwake) {
-            ShizukuController.applyAwake(this, true)
+            ShizukuController.applyAwake(this, true, keepScreenOn)
+        } else {
+            ShizukuController.setKeepScreenOn(this, keepScreenOn)
         }
 
         if (intent?.action == ACTION_BLANK_SCREEN) {
@@ -158,11 +194,17 @@ class RedEyeService : Service() {
         ShizukuController.setHardwareKeyListener(null)
         RedEyeState.removeShizukuListener(shizukuDozeListener)
         RedEyeState.removeDisplayBlankListener(displayBlankListener)
+        RedEyeState.removeKeepScreenOnListener(keepScreenOnListener)
         cleanupAwakeState()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun scheduleWakeLockKeepAlive() {
+        mainHandler.removeCallbacks(wakeLockKeepAliveRunnable)
+        mainHandler.postDelayed(wakeLockKeepAliveRunnable, WAKELOCK_REFRESH_MS)
+    }
 
     private fun scheduleDisplayBlank(collapseShade: Boolean, delayMs: Long) {
         cancelPendingBlank()
@@ -216,10 +258,10 @@ class RedEyeService : Service() {
 
     private fun exitDisplayBlankMode(restoreHardware: Boolean) {
         cancelPendingBlank()
-        releaseScreenWakeLock()
         touchShield.hide(this)
         val wasBlanked = RedEyeState.isDisplayBlanked
         RedEyeState.setDisplayBlanked(this, false)
+        syncScreenWakeLock()
         if (restoreHardware && (wasBlanked || ShizukuController.getStatus(this) == ShizukuStatus.GRANTED)) {
             ShizukuController.setDisplayPower(this, on = true)
         }
@@ -229,6 +271,7 @@ class RedEyeService : Service() {
     private fun cleanupAwakeState() {
         if (cleanedUp) return
         cleanedUp = true
+        mainHandler.removeCallbacks(wakeLockKeepAliveRunnable)
         cancelPendingBlank()
         needsWakeRestoreOnScreenOn = false
         releaseScreenWakeLock()
@@ -236,7 +279,17 @@ class RedEyeService : Service() {
         releaseCpuWakeLock()
         RedEyeState.setDisplayBlanked(this, false)
         RedEyeState.setAwake(this, false)
-        ShizukuController.applyAwake(this, false)
+        ShizukuController.applyAwake(this, false, keepScreenOn = false)
+    }
+
+    private fun syncScreenWakeLock() {
+        val shouldHoldScreen = RedEyeState.isAwake && !cleanedUp &&
+            (RedEyeState.isDisplayBlanked || RedEyeState.isKeepScreenOn(this))
+        if (shouldHoldScreen) {
+            acquireScreenWakeLock()
+        } else {
+            releaseScreenWakeLock()
+        }
     }
 
     // Kernel-only PARTIAL_WAKE_LOCK lets display enter standby while keeping CPU/kernel awake.
@@ -263,14 +316,14 @@ class RedEyeService : Service() {
         cpuWakeLock = null
     }
 
-    // Held only during Screen-Off Awake mode so auto-sleep timeout never pauses foreground apps.
+    // Held when Keep Screen On is enabled OR while Screen-Off Awake is active so idle timeout never calls goToSleep().
     @Suppress("DEPRECATION")
     private fun acquireScreenWakeLock() {
         val powerManager = getSystemService(PowerManager::class.java) ?: return
         if (screenWakeLock == null) {
             screenWakeLock = powerManager.newWakeLock(
                 PowerManager.SCREEN_BRIGHT_WAKE_LOCK,
-                "RedEye:ScreenOffAwake"
+                "RedEye:ScreenAwake"
             ).apply {
                 setReferenceCounted(false)
             }
@@ -371,12 +424,15 @@ class RedEyeService : Service() {
         }
 
         val blanked = RedEyeState.isDisplayBlanked
+        val keepScreenOn = RedEyeState.isKeepScreenOn(this)
         val canBlank = ShizukuController.getStatus(this) == ShizukuStatus.GRANTED ||
             Settings.canDrawOverlays(this)
 
         val textRes = when {
             blanked && RedEyeState.isPowerKeyGrabbed -> R.string.notification_text_screen_off_power
             blanked -> R.string.notification_text_screen_off
+            keepScreenOn && RedEyeState.isPowerKeyGrabbed -> R.string.notification_text_shizuku_screen_on
+            keepScreenOn -> R.string.notification_text_screen_on
             RedEyeState.isPowerKeyGrabbed -> R.string.notification_text_shizuku_power
             RedEyeState.isShizukuDozeDisabled -> R.string.notification_text_shizuku
             else -> R.string.notification_text
@@ -438,6 +494,7 @@ class RedEyeService : Service() {
         const val ACTION_STOP = "com.iolmoapp.redeye.ACTION_STOP"
         const val ACTION_BLANK_SCREEN = "com.iolmoapp.redeye.ACTION_BLANK_SCREEN"
         const val ACTION_WAKE_SCREEN = "com.iolmoapp.redeye.ACTION_WAKE_SCREEN"
+        const val ACTION_UPDATE_KEEP_SCREEN_ON = "com.iolmoapp.redeye.ACTION_UPDATE_KEEP_SCREEN_ON"
         const val EXTRA_COLLAPSE_SHADE = "collapse_shade"
         const val EXTRA_DELAY_MS = "delay_ms"
         const val SHADE_COLLAPSE_DELAY_MS = 450L
@@ -445,6 +502,7 @@ class RedEyeService : Service() {
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
         private const val VOLUME_WAKE_GRACE_MS = 800L
         private const val MAX_BLANK_DELAY_MS = 2000L
+        private const val WAKELOCK_REFRESH_MS = 60_000L
         private const val CHANNEL_ID = "redeye_awake"
         private const val NOTIFICATION_ID = 1001
 
@@ -455,6 +513,18 @@ class RedEyeService : Service() {
                 action = ACTION_START
             }
             dispatchServiceIntent(appCtx, intent)
+        }
+
+        fun setKeepScreenOn(context: Context, enabled: Boolean) {
+            val appCtx = context.applicationContext
+            RedEyeState.setKeepScreenOn(appCtx, enabled)
+            if (RedEyeState.isAwake) {
+                val intent = Intent(appCtx, RedEyeService::class.java).apply {
+                    action = ACTION_UPDATE_KEEP_SCREEN_ON
+                }
+                runCatching { appCtx.startService(intent) }
+                    .onFailure { ShizukuController.setKeepScreenOn(appCtx, enabled) }
+            }
         }
 
         fun blankScreen(context: Context, collapseShade: Boolean = false, delayMs: Long = 0L) {
@@ -491,7 +561,7 @@ class RedEyeService : Service() {
             if (!stopped) {
                 RedEyeState.setDisplayBlanked(appCtx, false)
                 RedEyeState.setAwake(appCtx, false)
-                ShizukuController.applyAwake(appCtx, false)
+                ShizukuController.applyAwake(appCtx, false, keepScreenOn = false)
             }
         }
 

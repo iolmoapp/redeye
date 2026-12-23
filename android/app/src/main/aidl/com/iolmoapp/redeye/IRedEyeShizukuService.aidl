@@ -23,4 +23,5 @@ interface IRedEyeShizukuService {
     boolean startPowerKeyGrab() = 15;
     void stopPowerKeyGrab() = 16;
     String getPowerKeyGrabStatus() = 17;
+    void setKeepScreenOn(boolean keepScreenOn) = 18;
 }

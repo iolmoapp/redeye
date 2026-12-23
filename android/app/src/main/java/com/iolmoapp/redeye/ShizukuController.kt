@@ -132,6 +132,8 @@ object ShizukuController {
     const val SHIZUKU_DOWNLOAD_URL = "https://shizuku.rikka.app/download/"
     const val REQUEST_CODE_PERMISSION = 4001
 
+    private val REBIND_BACKOFF_MS = longArrayOf(1500L, 4000L, 10_000L)
+
     interface HardwareKeyListener {
         fun onVolumeChordBlankRequest()
         fun onVolumeWakeRequest()
@@ -159,6 +161,8 @@ object ShizukuController {
     @Volatile
     private var desiredAwake: Boolean = false
     @Volatile
+    private var desiredKeepScreenOn: Boolean = false
+    @Volatile
     private var dozeDisabledByUs: Boolean = false
     @Volatile
     private var displayBlankedByUs: Boolean = false
@@ -167,6 +171,8 @@ object ShizukuController {
 
     private var boundService: IRedEyeShizukuService? = null
     private var bindingInProgress: Boolean = false
+    private var rebindAttempts: Int = 0
+    private var pendingRebindRunnable: Runnable? = null
     private val pendingActions = ArrayDeque<(IRedEyeShizukuService) -> Unit>()
 
     private val remoteCallback = object : IRedEyeShizukuCallback.Stub() {
@@ -259,12 +265,18 @@ object ShizukuController {
         return true
     }
 
-    fun applyAwake(context: Context, awake: Boolean) {
+    fun applyAwake(
+        context: Context,
+        awake: Boolean,
+        keepScreenOn: Boolean = RedEyeState.isKeepScreenOn(context)
+    ) {
         init(context)
         val ctx = context.applicationContext
         desiredAwake = awake
+        desiredKeepScreenOn = keepScreenOn
 
         if (awake) {
+            cancelPendingRebind()
             if (getStatus(ctx) != ShizukuStatus.GRANTED) {
                 RedEyeState.setShizukuDozeDisabled(ctx, false)
                 RedEyeState.setPowerKeyGrabbed(ctx, false)
@@ -273,6 +285,7 @@ object ShizukuController {
             }
             withService(ctx) { service ->
                 runCatching { service.registerClient(clientToken, remoteCallback) }
+                runCatching { service.setKeepScreenOn(desiredKeepScreenOn) }
                 val disabled = runCatching { service.disableDoze(ctx.packageName) }.getOrDefault(false)
                 if (desiredAwake) {
                     dozeDisabledByUs = disabled
@@ -288,6 +301,7 @@ object ShizukuController {
                     runCatching { service.startVolumeKeyMonitor() }
                 } else {
                     // User toggled OFF while disableDoze was in flight; restore immediately.
+                    runCatching { service.setKeepScreenOn(false) }
                     runCatching { service.stopPowerKeyGrab() }
                     runCatching { service.stopVolumeKeyMonitor() }
                     if (displayBlankedByUs) {
@@ -307,6 +321,7 @@ object ShizukuController {
                 notifyStatusListeners()
             }
         } else {
+            cancelPendingRebind()
             val needRestoreDisplay = displayBlankedByUs || RedEyeState.isDisplayBlanked
             val shouldRestore = dozeDisabledByUs || needRestoreDisplay ||
                 RedEyeState.isPowerKeyGrabbed || synchronized(lock) { boundService != null }
@@ -316,6 +331,7 @@ object ShizukuController {
             if (shouldRestore && getStatus(ctx) == ShizukuStatus.GRANTED) {
                 withService(ctx) { service ->
                     if (!desiredAwake) {
+                        runCatching { service.setKeepScreenOn(false) }
                         runCatching { service.stopPowerKeyGrab() }
                         runCatching { service.stopVolumeKeyMonitor() }
                         if (needRestoreDisplay || displayBlankedByUs) {
@@ -334,6 +350,25 @@ object ShizukuController {
                 displayBlankedByUs = false
                 unbindLocked(ctx.packageName)
                 notifyStatusListeners()
+            }
+        }
+    }
+
+    fun setKeepScreenOn(context: Context, keepScreenOn: Boolean) {
+        init(context)
+        desiredKeepScreenOn = keepScreenOn
+        val ctx = context.applicationContext
+        if (!desiredAwake || getStatus(ctx) != ShizukuStatus.GRANTED) return
+        val current = synchronized(lock) { boundService }
+        if (current != null) {
+            executor.execute {
+                runCatching { current.setKeepScreenOn(keepScreenOn) }
+            }
+        } else {
+            withService(ctx) { service ->
+                if (desiredAwake) {
+                    runCatching { service.setKeepScreenOn(desiredKeepScreenOn) }
+                }
             }
         }
     }
@@ -433,7 +468,7 @@ object ShizukuController {
         val ctx = context.applicationContext
         if (getStatus(ctx) != ShizukuStatus.GRANTED) return
         if (desiredAwake) {
-            applyAwake(ctx, true)
+            applyAwake(ctx, true, desiredKeepScreenOn)
             return
         }
         if (!whitelistedOnce.compareAndSet(false, true)) return
@@ -452,12 +487,13 @@ object ShizukuController {
     private fun onBinderReceived() {
         val ctx = appContext
         if (ctx != null && desiredAwake && getStatus(ctx) == ShizukuStatus.GRANTED && !dozeDisabledByUs) {
-            applyAwake(ctx, true)
+            applyAwake(ctx, true, desiredKeepScreenOn)
         }
         notifyStatusListeners()
     }
 
     private fun onBinderDead() {
+        cancelPendingRebind()
         synchronized(lock) {
             boundService = null
             bindingInProgress = false
@@ -478,12 +514,43 @@ object ShizukuController {
         val ctx = appContext
         if (ctx != null && grantResult == PackageManager.PERMISSION_GRANTED) {
             if (desiredAwake) {
-                applyAwake(ctx, true)
+                applyAwake(ctx, true, desiredKeepScreenOn)
             } else {
                 ensureWhitelisted(ctx)
             }
         }
         notifyStatusListeners()
+    }
+
+    private fun scheduleRebindIfAwake(ctx: Context) {
+        val delayMs: Long
+        synchronized(lock) {
+            if (!desiredAwake || pendingRebindRunnable != null) return
+            if (getStatus(ctx) != ShizukuStatus.GRANTED) return
+            val idx = rebindAttempts.coerceAtMost(REBIND_BACKOFF_MS.lastIndex)
+            delayMs = REBIND_BACKOFF_MS[idx]
+            rebindAttempts++
+            val task = Runnable {
+                synchronized(lock) { pendingRebindRunnable = null }
+                if (desiredAwake && getStatus(ctx) == ShizukuStatus.GRANTED) {
+                    applyAwake(ctx, true, desiredKeepScreenOn)
+                }
+            }
+            pendingRebindRunnable = task
+            mainHandler.postDelayed(task, delayMs)
+        }
+    }
+
+    private fun cancelPendingRebind() {
+        val task: Runnable?
+        synchronized(lock) {
+            task = pendingRebindRunnable
+            pendingRebindRunnable = null
+            rebindAttempts = 0
+        }
+        if (task != null) {
+            mainHandler.removeCallbacks(task)
+        }
     }
 
     private fun withService(context: Context, action: (IRedEyeShizukuService) -> Unit) {
@@ -519,6 +586,9 @@ object ShizukuController {
                     synchronized(lock) {
                         boundService = service
                         bindingInProgress = false
+                        rebindAttempts = 0
+                        pendingRebindRunnable?.let { mainHandler.removeCallbacks(it) }
+                        pendingRebindRunnable = null
                         drained = pendingActions.toList()
                         pendingActions.clear()
                     }
@@ -532,12 +602,20 @@ object ShizukuController {
                         bindingInProgress = false
                         pendingActions.clear()
                     }
-                    appContext?.let { ctx ->
+                    dozeDisabledByUs = false
+                    displayBlankedByUs = false
+                    val ctx = appContext
+                    if (ctx != null) {
                         RedEyeState.setPowerKeyGrabbed(ctx, false)
+                        RedEyeState.setShizukuDozeDisabled(ctx, false)
                         RedEyeState.setDisplayBlanked(ctx, false)
                     }
                     mainHandler.post { hardwareKeyListener?.onPowerKeyWakeRequest() }
                     notifyStatusListeners()
+                    // HyperOS 4 may kill the :shizuku UserService while RedEye is still ON; auto-rebind.
+                    if (ctx != null && desiredAwake) {
+                        scheduleRebindIfAwake(ctx)
+                    }
                 }
             )
         }
@@ -582,6 +660,7 @@ object ShizukuController {
         testBackend: ShizukuBackend = LiveShizukuBackend(),
         testExecutor: Executor = defaultExecutor
     ) {
+        cancelPendingRebind()
         synchronized(lock) {
             boundService = null
             bindingInProgress = false
@@ -592,6 +671,7 @@ object ShizukuController {
         statusListeners.clear()
         appContext = null
         desiredAwake = false
+        desiredKeepScreenOn = false
         dozeDisabledByUs = false
         displayBlankedByUs = false
         hardwareKeyListener = null

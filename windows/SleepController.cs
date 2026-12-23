@@ -11,6 +11,7 @@ public sealed class SavedPowerState
 {
     public bool Active { get; set; }
     public bool ManagedByPowerScheme { get; set; }
+    public bool KeepScreenOn { get; set; }
     public bool HasLidSetting { get; set; }
     public uint AcLidAction { get; set; } = 1;
     public uint DcLidAction { get; set; } = 1;
@@ -35,6 +36,7 @@ public sealed class SleepController
 
     private const uint EsContinuous = 0x80000000;
     private const uint EsSystemRequired = 0x00000001;
+    private const uint EsDisplayRequired = 0x00000002;
 
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AppRunName = "RedEye";
@@ -105,9 +107,30 @@ public sealed class SleepController
     }
 
     /// Must be called on a single persistent thread (the WPF UI thread) because Win32 execution state is per-thread.
-    public void ApplyThreadExecutionState(bool keepAwake)
+    public void ApplyThreadExecutionState(bool keepAwake, bool keepScreenOn = false)
     {
-        SetThreadExecutionState(keepAwake ? (EsContinuous | EsSystemRequired) : EsContinuous);
+        uint flags = EsContinuous;
+        if (keepAwake)
+        {
+            flags |= EsSystemRequired;
+            if (keepScreenOn)
+            {
+                flags |= EsDisplayRequired;
+            }
+        }
+        SetThreadExecutionState(flags);
+    }
+
+    public bool IsKeepScreenOnEnabled()
+    {
+        return LoadState()?.KeepScreenOn ?? false;
+    }
+
+    public void SetKeepScreenOnEnabled(bool enabled)
+    {
+        var state = LoadState() ?? new SavedPowerState();
+        state.KeepScreenOn = enabled;
+        SaveState(state);
     }
 
     public bool IsLaunchAtLoginEnabled()
@@ -175,6 +198,7 @@ public sealed class SleepController
         try
         {
             var existing = LoadState();
+            bool keepScreenOn = existing?.KeepScreenOn ?? false;
 
             if (!TryGetActiveScheme(out Guid scheme))
             {
@@ -182,13 +206,15 @@ public sealed class SleepController
                 var fallback = existing ?? new SavedPowerState();
                 fallback.Active = disable;
                 fallback.ManagedByPowerScheme = false;
+                fallback.KeepScreenOn = keepScreenOn;
                 SaveState(fallback);
                 return (true, disable, null);
             }
 
             if (disable)
             {
-                var backup = existing is { Active: true } ? existing : CaptureCurrentBackup(ref scheme);
+                var backup = existing is { Active: true } ? existing : CaptureCurrentBackup(ref scheme, keepScreenOn);
+                backup.KeepScreenOn = keepScreenOn;
                 var writeRes = ApplyAwakeScheme(ref scheme, backup);
 
                 if (writeRes == ErrorAccessDenied && allowElevate)
@@ -227,6 +253,7 @@ public sealed class SleepController
             else
             {
                 var backup = existing ?? new SavedPowerState();
+                backup.KeepScreenOn = keepScreenOn;
                 if (backup.ManagedByPowerScheme)
                 {
                     var writeRes = RestoreNormalScheme(ref scheme, backup);
@@ -263,11 +290,13 @@ public sealed class SleepController
         (uint ac, uint dc)? lid = hasScheme ? ReadAcDc(ref scheme, ref SubButtons, ref LidAction) : null;
         (uint ac, uint dc)? hibernate = hasScheme ? ReadAcDc(ref scheme, ref SubSleep, ref HibernateIdle) : null;
         bool disabled = ReadSleepDisabled();
+        bool keepScreenOn = IsKeepScreenOnEnabled();
         return JsonSerializer.Serialize(new
         {
             platform = "windows",
             hasActiveScheme = hasScheme,
             sleepDisabled = disabled,
+            keepScreenOn,
             hasStandby = standby.HasValue,
             hasLid = lid.HasValue,
             hasHibernate = hibernate.HasValue
@@ -277,12 +306,20 @@ public sealed class SleepController
     public (bool ok, string report) RunToggleRoundTripTest()
     {
         bool initial = ReadSleepDisabled();
+        bool initialKeepScreenOn = IsKeepScreenOnEnabled();
+
+        SetKeepScreenOnEnabled(true);
+        bool keepOnSaved = IsKeepScreenOnEnabled();
         var (okOn, stateOn, errOn) = SetSleepDisabled(true, allowElevate: false);
         bool readOn = ReadSleepDisabled();
+        bool keepOnPreservedDuringToggle = IsKeepScreenOnEnabled();
         var (okOff, stateOff, errOff) = SetSleepDisabled(initial, allowElevate: false);
         bool readOff = ReadSleepDisabled();
+        SetKeepScreenOnEnabled(initialKeepScreenOn);
+        bool keepOnRestored = IsKeepScreenOnEnabled() == initialKeepScreenOn;
 
-        bool passed = okOn && stateOn && readOn && okOff && (stateOff == initial) && (readOff == initial);
+        bool passed = okOn && stateOn && readOn && okOff && (stateOff == initial) && (readOff == initial) &&
+                      keepOnSaved && keepOnPreservedDuringToggle && keepOnRestored;
         string report = JsonSerializer.Serialize(new
         {
             passed,
@@ -294,7 +331,10 @@ public sealed class SleepController
             okOff,
             stateOff,
             readOff,
-            errOff
+            errOff,
+            keepOnSaved,
+            keepOnPreservedDuringToggle,
+            keepOnRestored
         });
         return (passed, report);
     }
@@ -397,7 +437,7 @@ public sealed class SleepController
         }
     }
 
-    private SavedPowerState CaptureCurrentBackup(ref Guid scheme)
+    private SavedPowerState CaptureCurrentBackup(ref Guid scheme, bool keepScreenOn)
     {
         var lid = ReadAcDc(ref scheme, ref SubButtons, ref LidAction);
         var standby = ReadAcDc(ref scheme, ref SubSleep, ref StandbyIdle);
@@ -407,6 +447,7 @@ public sealed class SleepController
         {
             Active = false,
             ManagedByPowerScheme = false,
+            KeepScreenOn = keepScreenOn,
             HasLidSetting = lid.HasValue,
             AcLidAction = lid?.ac ?? 1,
             DcLidAction = lid?.dc ?? 1,

@@ -11,21 +11,27 @@ namespace RedEye;
 public partial class MainWindow : Window
 {
     private readonly Action _onToggle;
+    private readonly Action _onToggleKeepScreenOn;
     private bool _forceClosing;
     private bool _isAwake;
+    private bool _keepScreenOn;
 
-    public MainWindow(Action onToggle, bool initialAwake)
+    public MainWindow(Action onToggle, Action onToggleKeepScreenOn, bool initialAwake, bool initialKeepScreenOn)
     {
         InitializeComponent();
         _onToggle = onToggle;
-        UpdateState(initialAwake, false, null);
+        _onToggleKeepScreenOn = onToggleKeepScreenOn;
+        UpdateState(initialAwake, initialKeepScreenOn, false, null);
     }
 
-    public void UpdateState(bool isAwake, bool isBusy, string? error)
+    public void UpdateState(bool isAwake, bool keepScreenOn, bool isBusy, string? error)
     {
         _isAwake = isAwake;
+        _keepScreenOn = keepScreenOn;
 
-        StatusText.Text = isAwake ? "Staying Awake" : "Sleep Enabled";
+        StatusText.Text = isAwake
+            ? (keepScreenOn ? "Staying Awake · Screen On" : "Staying Awake")
+            : "Sleep Enabled";
         StatusText.Foreground = isAwake
             ? new SolidColorBrush(MediaColor.FromRgb(255, 171, 46))
             : new SolidColorBrush(MediaColor.FromArgb(145, 255, 255, 255));
@@ -61,6 +67,25 @@ public partial class MainWindow : Window
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
         };
         ThumbTransform.BeginAnimation(TranslateTransform.XProperty, anim);
+
+        if (keepScreenOn)
+        {
+            KeepScreenOnTrack.Background = new LinearGradientBrush(
+                MediaColor.FromRgb(255, 171, 46),
+                MediaColor.FromRgb(245, 107, 15),
+                0
+            );
+        }
+        else
+        {
+            KeepScreenOnTrack.Background = new SolidColorBrush(MediaColor.FromRgb(48, 51, 64));
+        }
+
+        var screenAnim = new DoubleAnimation(keepScreenOn ? 18 : 0, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        KeepScreenOnThumbTransform.BeginAnimation(TranslateTransform.XProperty, screenAnim);
 
         if (!string.IsNullOrWhiteSpace(error))
         {
@@ -118,5 +143,10 @@ public partial class MainWindow : Window
     private void ToggleButton_Click(object sender, RoutedEventArgs e)
     {
         _onToggle();
+    }
+
+    private void KeepScreenOnButton_Click(object sender, RoutedEventArgs e)
+    {
+        _onToggleKeepScreenOn();
     }
 }
