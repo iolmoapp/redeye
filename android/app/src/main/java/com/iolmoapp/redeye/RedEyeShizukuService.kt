@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.IBinder
 import android.os.Process
 import android.os.SystemClock
+import android.view.KeyEvent
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
@@ -60,7 +61,15 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
             dispatchCallback { it.onVolumeWakeRequest() }
         },
         onLongPowerPress = {
-            runCommand(4096, "input", "keyevent", "--longpress", "26")
+            Thread({
+                runCommand(4096, "input", "keyevent", "--longpress", "26")
+            }, "redeye-longpwr").apply {
+                isDaemon = true
+                start()
+            }
+        },
+        onScreenshotChord = {
+            PowerKeyGrabber.injectKeyPress(KeyEvent.KEYCODE_SYSRQ)
         },
         onForwardKey = { keyCode, isDown ->
             PowerKeyGrabber.injectKeyEvent(keyCode, isDown)
@@ -366,6 +375,12 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
             BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                 while (monitorRunning.get() && !Thread.currentThread().isInterrupted) {
                     val line = reader.readLine() ?: break
+                    // Secondary chord feed in case an auxiliary hardware button evdev node was not directly opened.
+                    PowerKeyDeviceScanner.parseGetEventKeyLine(line)?.let { (code, isDown) ->
+                        if (PowerKeyDeviceScanner.isOtherPhysicalButton(code)) {
+                            powerKeyGrabber.notifyExternalKey(code, isDown)
+                        }
+                    }
                     val action = detector.onGetEventLine(
                         line = line,
                         nowMs = SystemClock.elapsedRealtime(),
@@ -377,7 +392,9 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
                             dispatchCallback { it.onVolumeWakeRequest() }
                         }
                         VolumeKeyAction.BLANK_DISPLAY -> {
-                            dispatchCallback { it.onVolumeChordBlankRequest() }
+                            if (!powerKeyGrabber.isPowerActiveOrRecent()) {
+                                dispatchCallback { it.onVolumeChordBlankRequest() }
+                            }
                         }
                         VolumeKeyAction.NONE -> Unit
                     }

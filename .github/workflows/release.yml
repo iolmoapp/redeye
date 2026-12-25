@@ -188,12 +188,18 @@ jobs:
 
           Keep your Mac, Windows PC, Linux laptop, or Android device awake from a single click in your top bar, pull-down Quick Settings, or minimal toggle dashboard.
 
-          ### What's New in v1.2
+          ### What's New in v1.2.1
+          - **Android — Multi-Button Chord & Screenshot Fix:**
+            - `PowerKeyGrabber` now passively observes auxiliary physical button evdev nodes (such as `pmic_resin` Volume Down, `gpio-keys` Volume Up, and side/camera buttons — read-only, without `EVIOCGRAB`) alongside the grabbed Power button, plus a `getevent` secondary feed.
+            - Screen-Off Awake now blanks the display **only** on a standalone short Power press (never when another physical button is held or pressed within the chord grace window, e.g. **Power + Volume Down** screenshot or **Power + Volume Up**).
+            - On **Power + Volume Down**, cancels long-press/blanking and injects `KEYCODE_SYSRQ` so hardware screenshots work cleanly while Power is grabbed (without ever injecting bare `KEYCODE_POWER` or sleeping the device).
+
+          ### Included from v1.2
           - **Native Switch Widgets & Control Center Toggles (All Platforms):**
-            - **macOS:** Added an embedded WidgetKit extension (`RedEyeControls.appex`) providing a native **Control Center & Menu Bar toggle** (`ControlWidgetToggle`, macOS 26 Tahoe+) and an **interactive Desktop & Notification Center switch widget** (macOS 14+), synced live via IOKit + `redeye://` / `DistributedNotificationCenter`, plus stabilized `NSStatusItem` menu bar visibility on macOS Tahoe.
-            - **Android:** Added a native **Home Screen Switch Widget** (`RedEyeAppWidgetProvider`, resizable 2×1 / 1×1) with 1-tap **Add Home Screen Widget** pinning, plus a one-time automatic **Quick Settings Switch** prompt on first launch (Android 13+).
-            - **Linux:** Added a native **GNOME Shell Quick Settings (Control Center) toggle extension** (`redeye@iolmoapp.com`, GNOME 45–49), a **KDE Plasma 6 switch widget** (`org.iolmoapp.redeye` Plasmoid), XDG Desktop Quick Actions (`redeye.desktop`), and `--toggle` / `--toggle-screen` / `--status` CLI commands.
-            - **Windows:** Added **Taskbar JumpList Quick Switches**, a **Taskbar Thumbnail Toolbar toggle button**, single-instance `--toggle` / `--toggle-screen` / `--toggle-widget` IPC, and an optional draggable **Desktop Switch Widget** (`Show Desktop Switch Widget` in the tray menu).
+            - **macOS:** Embedded `RedEyeControls.appex` Control Center & Menu Bar toggle (macOS 26+) and interactive Desktop/Notification Center switch widget (macOS 14+).
+            - **Android:** Resizable Home Screen Switch Widget (`RedEyeAppWidgetProvider`) + one-time auto-prompt for Quick Settings switch on first launch (Android 13+).
+            - **Linux:** GNOME Shell 45–49 Quick Settings toggle (`redeye@iolmoapp.com`), KDE Plasma 6 widget (`org.iolmoapp.redeye`), and XDG desktop quick actions.
+            - **Windows:** Taskbar JumpList Quick Switches, Taskbar Thumbnail toggle button, and optional draggable Desktop Switch Widget.
 
           ### Downloads
           - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)

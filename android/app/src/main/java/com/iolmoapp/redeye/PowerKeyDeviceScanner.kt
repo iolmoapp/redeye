@@ -25,10 +25,16 @@ internal object PowerKeyDeviceScanner {
     const val KEY_POWER = 116
     const val KEY_POWER_HEX = "0074"
 
+    // Linux input-event-codes.h: BTN_MISC (0x100) .. BTN_TOOL_QUADTAP (0x15f) cover mouse/gamepad/touchscreen buttons.
+    private const val BTN_RANGE_START = 0x100
+    private const val BTN_RANGE_END = 0x15f
+
     private const val MAX_ALLOWED_KEYS = 8
+    private const val MAX_AUX_ALLOWED_KEYS = 24
     private val DEVICE_HEADER_REGEX = Regex("^add device \\d+:\\s+(/dev/input/event\\d+)\\s*$")
     private val NAME_REGEX = Regex("^name:\\s+\"(.*)\"\\s*$")
     private val HEX_CODE_REGEX = Regex("\\b[0-9a-f]{4}\\b")
+    private val WHITESPACE_REGEX = Regex("\\s+")
 
     private val EXCLUDED_NAME_TOKENS = listOf(
         "touch",
@@ -147,11 +153,71 @@ internal object PowerKeyDeviceScanner {
     }
 
     fun isSafePowerKeyCandidate(dev: InputDeviceInfo): Boolean {
+        if (!isSafeHardwareKeyDevice(dev, MAX_ALLOWED_KEYS)) return false
+        return KEY_POWER_HEX in dev.keyCodes
+    }
+
+    /**
+     * Selects non-grabbed physical button devices (e.g. `pmic_resin` VolDown, `gpio-keys` VolUp,
+     * side/camera keys) for read-only passive observation so multi-button combos with Power
+     * (like Power + VolDown screenshot) never trigger Screen-Off Awake.
+     */
+    fun selectAuxiliaryKeyDevices(
+        devices: List<InputDeviceInfo>,
+        excludedPaths: Set<String>
+    ): List<InputDeviceInfo> {
+        return devices.filter { dev ->
+            dev.path !in excludedPaths &&
+                isSafeHardwareKeyDevice(dev, MAX_AUX_ALLOWED_KEYS) &&
+                dev.keyCodes.any { hex ->
+                    val code = hex.toIntOrNull(16)
+                    code != null && isOtherPhysicalButton(code)
+                }
+        }
+    }
+
+    fun isOtherPhysicalButton(code: Int): Boolean {
+        if (code <= 0 || code == KEY_POWER) return false
+        if (code in BTN_RANGE_START..BTN_RANGE_END) return false
+        return true
+    }
+
+    /**
+     * Parses a raw `getevent` EV_KEY line (numeric hex or symbolic `-l` format) into a
+     * `(linuxKeyCode, isDown)` pair, ignoring key repeats (`2`) and non-EV_KEY events.
+     */
+    fun parseGetEventKeyLine(line: String): Pair<Int, Boolean>? {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return null
+        val parts = trimmed.split(WHITESPACE_REGEX)
+        if (parts.size < 4) return null
+
+        val type = parts[1].lowercase()
+        if (type != "0001" && type != "ev_key") return null
+
+        val value = parts[3].lowercase()
+        val isDown = when (value) {
+            "00000001", "down" -> true
+            "00000000", "up" -> false
+            else -> return null
+        }
+
+        val rawCode = parts[2].lowercase()
+        val code = when (rawCode) {
+            "key_power" -> KEY_POWER
+            "key_volumedown" -> KEY_VOLUMEDOWN
+            "key_volumeup" -> KEY_VOLUMEUP
+            else -> rawCode.toIntOrNull(16) ?: return null
+        }
+        return code to isDown
+    }
+
+    private fun isSafeHardwareKeyDevice(dev: InputDeviceInfo, maxKeys: Int): Boolean {
         if (!dev.path.startsWith("/dev/input/event")) return false
-        if (KEY_POWER_HEX !in dev.keyCodes) return false
+        if (dev.keyCodes.isEmpty()) return false
         if (dev.hasAbsEvents) return false
         if (dev.hasDirectOrPointerProp) return false
-        if (dev.keyCodes.size > MAX_ALLOWED_KEYS) return false
+        if (dev.keyCodes.size > maxKeys) return false
 
         val lower = dev.name.lowercase()
         if (EXCLUDED_NAME_TOKENS.any { lower.contains(it) }) return false

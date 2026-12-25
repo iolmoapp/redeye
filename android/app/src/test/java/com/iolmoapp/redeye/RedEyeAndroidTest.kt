@@ -547,6 +547,129 @@ class RedEyeAndroidTest {
         val withoutPmic = parsed.filterNot { it.path == "/dev/input/event1" }
         val fallbackSelected = PowerKeyDeviceScanner.selectSafePowerKeyDevices(withoutPmic)
         assertEquals(listOf("/dev/input/event3"), fallbackSelected.map { it.path })
+
+        // Verify auxiliary hardware button nodes (pmic_resin VolDown, gpio-keys VolUp) are selected
+        // for read-only chord observation while grabbed pmic_pwrkey, touchscreen, and uinput are excluded.
+        val auxSelected = PowerKeyDeviceScanner.selectAuxiliaryKeyDevices(parsed, setOf("/dev/input/event1"))
+        assertEquals(listOf("/dev/input/event2", "/dev/input/event3"), auxSelected.map { it.path })
+
+        assertTrue(PowerKeyDeviceScanner.isOtherPhysicalButton(PowerKeyDeviceScanner.KEY_VOLUMEDOWN))
+        assertTrue(PowerKeyDeviceScanner.isOtherPhysicalButton(PowerKeyDeviceScanner.KEY_VOLUMEUP))
+        assertTrue(PowerKeyDeviceScanner.isOtherPhysicalButton(212)) // KEY_CAMERA
+        assertFalse(PowerKeyDeviceScanner.isOtherPhysicalButton(PowerKeyDeviceScanner.KEY_POWER))
+        assertFalse(PowerKeyDeviceScanner.isOtherPhysicalButton(0x14a)) // BTN_TOUCH
+        assertFalse(PowerKeyDeviceScanner.isOtherPhysicalButton(0x145)) // BTN_TOOL_FINGER
+
+        assertEquals(
+            PowerKeyDeviceScanner.KEY_VOLUMEDOWN to true,
+            PowerKeyDeviceScanner.parseGetEventKeyLine("/dev/input/event2: 0001 0072 00000001")
+        )
+        assertEquals(
+            PowerKeyDeviceScanner.KEY_VOLUMEUP to false,
+            PowerKeyDeviceScanner.parseGetEventKeyLine("/dev/input/event3: EV_KEY KEY_VOLUMEUP UP")
+        )
+        assertEquals(
+            212 to true,
+            PowerKeyDeviceScanner.parseGetEventKeyLine("/dev/input/event5: 0001 00d4 00000001")
+        )
+        assertNull(PowerKeyDeviceScanner.parseGetEventKeyLine("/dev/input/event2: 0001 0072 00000002"))
+        assertNull(PowerKeyDeviceScanner.parseGetEventKeyLine("/dev/input/event0: 0003 0035 00000200"))
+    }
+
+    @Test
+    fun powerKeyStateMachineBlanksOnlyOnStandalonePowerAndSuppressesScreenshotAndButtonChords() {
+        val sm = PowerKeyChordStateMachine()
+
+        // 1. Standalone short Power press -> schedules blank, fires after post-release grace window
+        val d1Down = sm.onPowerKey(isDown = true, nowMs = 1000L, isDisplayBlanked = false)
+        assertTrue(d1Down.scheduleLongPress)
+        assertFalse(d1Down.triggerScreenshotChord)
+        val d1Up = sm.onPowerKey(isDown = false, nowMs = 1120L, isDisplayBlanked = false)
+        assertNotNull("Expected standalone short Power press to schedule blank", d1Up.scheduleShortBlankSeq)
+        assertTrue(sm.onShortBlankTimerFired(d1Up.scheduleShortBlankSeq!!, nowMs = 1250L, isDisplayBlanked = false))
+
+        // 2. VolDown held first, then Power (screenshot chord) -> no blank, no long-press, triggers screenshot once
+        val v2Down = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 2000L, isDisplayBlanked = false)
+        assertFalse(v2Down.triggerScreenshotChord)
+        val p2Down = sm.onPowerKey(isDown = true, nowMs = 2040L, isDisplayBlanked = false)
+        assertFalse("Should not schedule long-press during screenshot chord", p2Down.scheduleLongPress)
+        assertTrue("Expected screenshot chord when VolDown + Power overlap", p2Down.triggerScreenshotChord)
+        assertFalse("Long-press timer must be suppressed during chord", sm.onLongPressTimerFired(nowMs = 2700L))
+        val p2Up = sm.onPowerKey(isDown = false, nowMs = 2150L, isDisplayBlanked = false)
+        assertNull("Must NOT blank screen after VolDown + Power screenshot", p2Up.scheduleShortBlankSeq)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 2180L, isDisplayBlanked = false)
+
+        // 3. Power pressed first, then VolDown -> cancels long-press, triggers screenshot once, no blank on release
+        val p3Down = sm.onPowerKey(isDown = true, nowMs = 3000L, isDisplayBlanked = false)
+        assertTrue(p3Down.scheduleLongPress)
+        val v3Down = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 3050L, isDisplayBlanked = false)
+        assertTrue(v3Down.cancelLongPress)
+        assertTrue(v3Down.triggerScreenshotChord)
+        assertTrue(v3Down.suppressGrabbedKeyForward)
+        // Secondary external getevent report of same VolDown press must NOT double-trigger screenshot
+        val v3Ext = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = true, nowMs = 3060L, isDisplayBlanked = false)
+        assertFalse(v3Ext.triggerScreenshotChord)
+        val p3Up = sm.onPowerKey(isDown = false, nowMs = 3160L, isDisplayBlanked = false)
+        assertNull("Must NOT blank screen after Power + VolDown screenshot", p3Up.scheduleShortBlankSeq)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 3190L, isDisplayBlanked = false)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = true, nowMs = 3195L, isDisplayBlanked = false)
+
+        // 4. Staggered screenshot: Power released 50ms BEFORE VolDown arrives (within 120ms grace window) -> cancels pending blank
+        sm.onPowerKey(isDown = true, nowMs = 4000L, isDisplayBlanked = false)
+        val p4Up = sm.onPowerKey(isDown = false, nowMs = 4080L, isDisplayBlanked = false)
+        assertNotNull(p4Up.scheduleShortBlankSeq)
+        val v4Late = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 4130L, isDisplayBlanked = false)
+        assertTrue("Late VolDown within grace window must cancel pending blank", v4Late.cancelPendingBlank)
+        assertTrue(v4Late.triggerScreenshotChord)
+        assertFalse("Cancelled blank timer must not fire", sm.onShortBlankTimerFired(p4Up.scheduleShortBlankSeq!!, nowMs = 4210L, isDisplayBlanked = false))
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 4230L, isDisplayBlanked = false)
+
+        // 5. Power + VolUp or Power + arbitrary hardware button (KEY_CAMERA) -> no blank and no screenshot
+        sm.onPowerKey(isDown = true, nowMs = 5000L, isDisplayBlanked = false)
+        val vu5 = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = true, fromExternal = false, nowMs = 5040L, isDisplayBlanked = false)
+        assertTrue(vu5.cancelLongPress)
+        assertFalse(vu5.triggerScreenshotChord)
+        assertNull(sm.onPowerKey(isDown = false, nowMs = 5150L, isDisplayBlanked = false).scheduleShortBlankSeq)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = false, fromExternal = false, nowMs = 5180L, isDisplayBlanked = false)
+
+        sm.onOtherKey(212, isDown = true, fromExternal = false, nowMs = 6000L, isDisplayBlanked = false) // KEY_CAMERA
+        val p6Down = sm.onPowerKey(isDown = true, nowMs = 6030L, isDisplayBlanked = false)
+        assertFalse(p6Down.triggerScreenshotChord)
+        assertNull(sm.onPowerKey(isDown = false, nowMs = 6120L, isDisplayBlanked = false).scheduleShortBlankSeq)
+        sm.onOtherKey(212, isDown = false, fromExternal = false, nowMs = 6160L, isDisplayBlanked = false)
+
+        // 6. Touchscreen BTN_TOUCH (0x14a) during Power press must NOT suppress blanking
+        sm.onOtherKey(0x14a, isDown = true, fromExternal = false, nowMs = 7000L, isDisplayBlanked = false)
+        sm.onPowerKey(isDown = true, nowMs = 7020L, isDisplayBlanked = false)
+        val p7Up = sm.onPowerKey(isDown = false, nowMs = 7100L, isDisplayBlanked = false)
+        assertNotNull("Touchscreen contact must not block standalone Power blank", p7Up.scheduleShortBlankSeq)
+        assertTrue(sm.onShortBlankTimerFired(p7Up.scheduleShortBlankSeq!!, nowMs = 7230L, isDisplayBlanked = false))
+        sm.onOtherKey(0x14a, isDown = false, fromExternal = false, nowMs = 7250L, isDisplayBlanked = false)
+
+        // 7. While display is already blanked, Power ALWAYS wakes even if another key is held
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = true, nowMs = 8000L, isDisplayBlanked = true)
+        val wakeDecision = sm.onPowerKey(isDown = true, nowMs = 8050L, isDisplayBlanked = true)
+        assertTrue("Power must always wake a blanked display", wakeDecision.triggerPowerWake)
+        assertNull(sm.onPowerKey(isDown = false, nowMs = 8150L, isDisplayBlanked = false).scheduleShortBlankSeq)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = true, nowMs = 8180L, isDisplayBlanked = false)
+
+        // 8. Stale key missing UP event expires after STALE_KEY_TIMEOUT_MS so Power blanking recovers
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = true, fromExternal = false, nowMs = 10_000L, isDisplayBlanked = false)
+        sm.onPowerKey(isDown = true, nowMs = 25_000L, isDisplayBlanked = false)
+        val p9Up = sm.onPowerKey(isDown = false, nowMs = 25_100L, isDisplayBlanked = false)
+        assertNotNull("Expired stale key should not permanently block Power blank", p9Up.scheduleShortBlankSeq)
+        assertTrue(sm.onShortBlankTimerFired(p9Up.scheduleShortBlankSeq!!, nowMs = 25_230L, isDisplayBlanked = false))
+
+        // 9. Pre-press grace window: VolDown released 40ms before Power suppresses blank; 300ms pause allows blank
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 30_000L, isDisplayBlanked = false)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 30_060L, isDisplayBlanked = false)
+        sm.onPowerKey(isDown = true, nowMs = 30_100L, isDisplayBlanked = false)
+        assertNull("Power pressed 40ms after VolDown release should not blank", sm.onPowerKey(isDown = false, nowMs = 30_180L, isDisplayBlanked = false).scheduleShortBlankSeq)
+
+        sm.onPowerKey(isDown = true, nowMs = 30_400L, isDisplayBlanked = false)
+        val p10Up = sm.onPowerKey(isDown = false, nowMs = 30_480L, isDisplayBlanked = false)
+        assertNotNull("Standalone Power 340ms after VolDown release should blank normally", p10Up.scheduleShortBlankSeq)
+        assertTrue(sm.onShortBlankTimerFired(p10Up.scheduleShortBlankSeq!!, nowMs = 30_620L, isDisplayBlanked = false))
     }
 
     @Test
