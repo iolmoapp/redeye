@@ -47,4 +47,9 @@
     <string name="notification_screen_off">Screen Off</string>
     <string name="notification_wake_screen">Wake Screen</string>
     <string name="notification_turn_off">Turn Off</string>
+    <string name="screenshot_channel_name">Screenshots</string>
+    <string name="screenshot_saved_title">Screenshot saved</string>
+    <string name="screenshot_saved_text">Tap to view in Gallery</string>
+    <string name="screenshot_share_action">Share</string>
+    <string name="screenshot_saved_toast">Screenshot saved</string>
 </resources>

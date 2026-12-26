@@ -3,11 +3,14 @@ package com.iolmoapp.redeye
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.service.quicksettings.Tile
 import android.view.View
 import android.view.WindowManager
+import java.io.ByteArrayOutputStream
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -771,6 +774,53 @@ class RedEyeAndroidTest {
         assertFalse(RedEyeState.wasTileAutoPrompted(app))
         Robolectric.buildActivity(MainActivity::class.java).setup().get()
         assertTrue("Expected first launch to auto-prompt QS tile once", RedEyeState.wasTileAutoPrompted(app))
+    }
+
+    @Test
+    fun screenshotSaverValidatesPngRoutesXiaomiDcimAndDecodesThumbnail() {
+        assertEquals("DCIM/Screenshots", ScreenshotSaver.preferredRelativePath(manufacturer = "Xiaomi", brand = "Xiaomi"))
+        assertEquals("DCIM/Screenshots", ScreenshotSaver.preferredRelativePath(manufacturer = "Xiaomi", brand = "Redmi"))
+        assertEquals("DCIM/Screenshots", ScreenshotSaver.preferredRelativePath(manufacturer = "Xiaomi", brand = "POCO"))
+        assertEquals("Pictures/Screenshots", ScreenshotSaver.preferredRelativePath(manufacturer = "Google", brand = "google"))
+        assertEquals("Pictures/Screenshots", ScreenshotSaver.preferredRelativePath(manufacturer = "samsung", brand = "samsung"))
+
+        assertFalse(ScreenshotSaver.isValidPng(ByteArray(0)))
+        assertFalse(ScreenshotSaver.isValidPng("not a png".toByteArray()))
+        assertNull(ScreenshotSaver.saveToGallery(app, "not a png".toByteArray()))
+
+        val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val out = ByteArrayOutputStream()
+        assertTrue(bmp.compress(Bitmap.CompressFormat.PNG, 100, out))
+        val pngBytes = out.toByteArray()
+
+        assertTrue(ScreenshotSaver.isValidPng(pngBytes))
+        assertTrue(ScreenshotSaver.buildFileName(1_700_000_000_000L).startsWith("Screenshot_"))
+        assertTrue(ScreenshotSaver.buildFileName(1_700_000_000_000L).endsWith(".png"))
+
+        val thumb = ScreenshotSaver.decodeNotificationThumbnail(pngBytes)
+        assertNotNull("Expected valid PNG thumbnail decode", thumb)
+
+        // Verify ParcelFileDescriptor callback transfer works end-to-end without leaking or throwing
+        val pipe = ParcelFileDescriptor.createPipe()
+        val received = mutableListOf<ByteArray>()
+        ShizukuController.setHardwareKeyListener(object : ShizukuController.HardwareKeyListener {
+            override fun onVolumeChordBlankRequest() = Unit
+            override fun onVolumeWakeRequest() = Unit
+            override fun onPowerKeyBlankRequest() = Unit
+            override fun onPowerKeyWakeRequest() = Unit
+            override fun onScreenshotCaptured(pngPipe: ParcelFileDescriptor) {
+                received.add(ParcelFileDescriptor.AutoCloseInputStream(pngPipe).use { it.readBytes() })
+            }
+        })
+        fakeBackend.binderAlive = true
+        fakeBackend.permissionGranted = true
+        ShizukuController.applyAwake(app, true)
+        ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(pngBytes) }
+        pipe[0].use { fakeService.registeredCallback?.onScreenshotCaptured(it) }
+        assertEquals(1, received.size)
+        assertTrue(pngBytes.contentEquals(received[0]))
+        ShizukuController.applyAwake(app, false)
+        ShizukuController.setHardwareKeyListener(null)
     }
 
     @Test

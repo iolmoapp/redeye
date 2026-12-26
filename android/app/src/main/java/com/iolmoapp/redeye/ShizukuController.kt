@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import rikka.shizuku.Shizuku
 import java.util.concurrent.CopyOnWriteArraySet
@@ -139,6 +140,9 @@ object ShizukuController {
         fun onVolumeWakeRequest()
         fun onPowerKeyBlankRequest()
         fun onPowerKeyWakeRequest()
+        fun onScreenshotCaptured(pngPipe: ParcelFileDescriptor) {
+            runCatching { pngPipe.close() }
+        }
     }
 
     private val lock = Any()
@@ -190,6 +194,16 @@ object ShizukuController {
 
         override fun onPowerKeyWakeRequest() {
             mainHandler.post { hardwareKeyListener?.onPowerKeyWakeRequest() }
+        }
+
+        override fun onScreenshotCaptured(pngPipe: ParcelFileDescriptor?) {
+            val pipe = pngPipe ?: return
+            val listener = hardwareKeyListener
+            if (listener != null) {
+                listener.onScreenshotCaptured(pipe)
+            } else {
+                runCatching { pipe.close() }
+            }
         }
     }
 

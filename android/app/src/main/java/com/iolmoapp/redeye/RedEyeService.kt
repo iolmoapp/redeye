@@ -10,14 +10,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.widget.Toast
 
 class RedEyeService : Service() {
 
@@ -76,6 +79,10 @@ class RedEyeService : Service() {
         override fun onPowerKeyWakeRequest() {
             ShizukuController.markDisplayAwakeLocally()
             exitDisplayBlankMode(restoreHardware = false)
+        }
+
+        override fun onScreenshotCaptured(pngPipe: ParcelFileDescriptor) {
+            handleCapturedScreenshot(pngPipe)
         }
     }
 
@@ -390,6 +397,106 @@ class RedEyeService : Service() {
         }
     }
 
+    private fun handleCapturedScreenshot(pngPipe: ParcelFileDescriptor) {
+        Thread({
+            val pngBytes = runCatching {
+                ParcelFileDescriptor.AutoCloseInputStream(pngPipe).use { it.readBytes() }
+            }.getOrNull() ?: return@Thread
+
+            val saved = ScreenshotSaver.saveToGallery(this@RedEyeService, pngBytes) ?: return@Thread
+            val thumbnail = ScreenshotSaver.decodeNotificationThumbnail(pngBytes)
+            postScreenshotSavedNotification(saved, thumbnail)
+            mainHandler.post {
+                runCatching {
+                    Toast.makeText(
+                        this@RedEyeService,
+                        R.string.screenshot_saved_toast,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }, "redeye-shot-save").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun postScreenshotSavedNotification(saved: SavedScreenshot, thumbnail: Bitmap?) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                SCREENSHOT_CHANNEL_ID,
+                getString(R.string.screenshot_channel_name),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                setShowBadge(false)
+                enableLights(false)
+                enableVibration(false)
+                setSound(null, null)
+            }
+            manager.createNotificationChannel(channel)
+        }
+
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(saved.uri, "image/png")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val viewPending = PendingIntent.getActivity(
+            this,
+            10,
+            viewIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/png"
+            putExtra(Intent.EXTRA_STREAM, saved.uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val shareChooser = Intent.createChooser(shareIntent, getString(R.string.screenshot_share_action)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val sharePending = PendingIntent.getActivity(
+            this,
+            11,
+            shareChooser,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, SCREENSHOT_CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this).setPriority(Notification.PRIORITY_HIGH)
+        }
+
+        builder
+            .setSmallIcon(R.drawable.ic_tile_awake)
+            .setContentTitle(getString(R.string.screenshot_saved_title))
+            .setContentText(getString(R.string.screenshot_saved_text))
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setContentIntent(viewPending)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_tile_awake),
+                    getString(R.string.screenshot_share_action),
+                    sharePending
+                ).build()
+            )
+
+        if (thumbnail != null) {
+            builder.setLargeIcon(thumbnail)
+            builder.setStyle(
+                Notification.BigPictureStyle()
+                    .bigPicture(thumbnail)
+                    .bigLargeIcon(null as Bitmap?)
+            )
+        }
+
+        runCatching { manager.notify(SCREENSHOT_NOTIFICATION_ID, builder.build()) }
+    }
+
     private fun buildNotification(): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -504,7 +611,9 @@ class RedEyeService : Service() {
         private const val MAX_BLANK_DELAY_MS = 2000L
         private const val WAKELOCK_REFRESH_MS = 60_000L
         private const val CHANNEL_ID = "redeye_awake"
+        private const val SCREENSHOT_CHANNEL_ID = "redeye_screenshots"
         private const val NOTIFICATION_ID = 1001
+        private const val SCREENSHOT_NOTIFICATION_ID = 1002
 
         fun start(context: Context) {
             val appCtx = context.applicationContext

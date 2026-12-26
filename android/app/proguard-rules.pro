@@ -2,6 +2,7 @@
 -keep class com.iolmoapp.redeye.MainActivity { *; }
 -keep class com.iolmoapp.redeye.RedEyeService { *; }
 -keep class com.iolmoapp.redeye.RedEyeTileService { *; }
+-keep class com.iolmoapp.redeye.RedEyeAppWidgetProvider { *; }
 -keep class com.iolmoapp.redeye.TileTrampolineActivity { *; }
 
 # Keep Shizuku UserService, AIDL interfaces, reflection bridges, and Shizuku API classes intact under R8
@@ -9,7 +10,9 @@
 -keep class com.iolmoapp.redeye.DisplayPowerBridge { *; }
 -keep class com.iolmoapp.redeye.ShizukuPowerBridge { *; }
 -keep class com.iolmoapp.redeye.PowerKeyGrabber { *; }
+-keep class com.iolmoapp.redeye.PowerKeyChordStateMachine { *; }
 -keep class com.iolmoapp.redeye.PowerKeyDeviceScanner { *; }
+-keep class com.iolmoapp.redeye.ScreenshotSaver { *; }
 -keep class com.iolmoapp.redeye.IRedEyeShizukuService { *; }
 -keep class com.iolmoapp.redeye.IRedEyeShizukuService$* { *; }
 -keep class com.iolmoapp.redeye.IRedEyeShizukuCallback { *; }

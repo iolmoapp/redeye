@@ -105,6 +105,17 @@ internal object DisplayPowerBridge {
         return resolveDisplayTokens().isNotEmpty()
     }
 
+    fun getPrimaryPhysicalDisplayId(): Long? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val scIds = runCatching { scGetPhysicalDisplayIdsMethod?.invoke(null) as? LongArray }.getOrNull()
+        if (scIds != null && scIds.isNotEmpty()) return scIds[0]
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val dcIds = runCatching { dcGetPhysicalDisplayIdsMethod?.invoke(null) as? LongArray }.getOrNull()
+            if (dcIds != null && dcIds.isNotEmpty()) return dcIds[0]
+        }
+        return null
+    }
+
     fun setDisplayPower(on: Boolean): Boolean {
         val setter = setDisplayPowerModeMethod ?: return false
         val tokens = resolveDisplayTokens()

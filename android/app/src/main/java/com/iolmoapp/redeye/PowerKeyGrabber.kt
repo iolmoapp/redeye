@@ -709,33 +709,6 @@ internal class PowerKeyGrabber(
         }
 
         /**
-         * Injects a full down+up key press (e.g. KEYCODE_SYSRQ for native screenshots on Power+VolDown)
-         * without blocking the caller or ever injecting bare KEYCODE_POWER.
-         */
-        fun injectKeyPress(keyCode: Int) {
-            Thread({
-                val now = SystemClock.uptimeMillis()
-                val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
-                val up = KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
-                val svc = inputManagerService
-                val method = injectInputEventMethod
-                if (svc != null && method != null) {
-                    val downOk = runCatching { method.invoke(svc, down, 0) as? Boolean ?: false }.getOrDefault(false)
-                    val upOk = if (downOk) {
-                        runCatching { method.invoke(svc, up, 0) as? Boolean ?: false }.getOrDefault(false)
-                    } else {
-                        false
-                    }
-                    if (downOk && upOk) return@Thread
-                }
-                RedEyeShizukuService.runCommand(4096, "input", "keyevent", keyCode.toString())
-            }, "redeye-keychord").apply {
-                isDaemon = true
-                start()
-            }
-        }
-
-        /**
          * Calls Linux `ioctl(fd, EVIOCGRAB, nonNullPtr)` via Android's `Os.ioctlInt`.
          * Returns `null` on success, or a short error label on failure.
          */
