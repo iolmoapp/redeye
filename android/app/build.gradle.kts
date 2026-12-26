@@ -79,6 +79,13 @@ android {
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
+            all {
+                // Google's Maven Central mirror avoids intermittent repo1.maven.org HTTP failures on CI runners.
+                it.systemProperty(
+                    "robolectric.dependency.repo.url",
+                    "https://maven-central.storage-download.googleapis.com/maven2"
+                )
+            }
         }
     }
 
