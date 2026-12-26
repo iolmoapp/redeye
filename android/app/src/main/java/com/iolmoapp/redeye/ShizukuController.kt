@@ -9,9 +9,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import rikka.shizuku.Shizuku
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -134,15 +134,15 @@ object ShizukuController {
     const val REQUEST_CODE_PERMISSION = 4001
 
     private val REBIND_BACKOFF_MS = longArrayOf(1500L, 4000L, 10_000L)
+    private const val SCREENSHOT_CHUNK_BYTES = 256 * 1024
+    private const val MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024
 
     interface HardwareKeyListener {
         fun onVolumeChordBlankRequest()
         fun onVolumeWakeRequest()
         fun onPowerKeyBlankRequest()
         fun onPowerKeyWakeRequest()
-        fun onScreenshotCaptured(pngPipe: ParcelFileDescriptor) {
-            runCatching { pngPipe.close() }
-        }
+        fun onScreenshotReady(shotId: Long, totalBytes: Int, error: String?) = Unit
     }
 
     private val lock = Any()
@@ -196,14 +196,8 @@ object ShizukuController {
             mainHandler.post { hardwareKeyListener?.onPowerKeyWakeRequest() }
         }
 
-        override fun onScreenshotCaptured(pngPipe: ParcelFileDescriptor?) {
-            val pipe = pngPipe ?: return
-            val listener = hardwareKeyListener
-            if (listener != null) {
-                listener.onScreenshotCaptured(pipe)
-            } else {
-                runCatching { pipe.close() }
-            }
+        override fun onScreenshotReady(shotId: Long, totalBytes: Int, error: String?) {
+            hardwareKeyListener?.onScreenshotReady(shotId, totalBytes, error)
         }
     }
 
@@ -445,6 +439,34 @@ object ShizukuController {
             }
             postResult(onResult, ok)
         }
+    }
+
+    fun readScreenshotBytes(shotId: Long, totalBytes: Int): ByteArray? {
+        if (shotId <= 0L || totalBytes <= 0 || totalBytes > MAX_SCREENSHOT_BYTES) return null
+        val service = synchronized(lock) { boundService } ?: return null
+        return runCatching {
+            val out = ByteArrayOutputStream(totalBytes)
+            var offset = 0
+            while (offset < totalBytes) {
+                val chunkLen = minOf(SCREENSHOT_CHUNK_BYTES, totalBytes - offset)
+                val chunk = service.readScreenshotChunk(shotId, offset, chunkLen) ?: return@runCatching null
+                if (chunk.isEmpty()) break
+                out.write(chunk)
+                offset += chunk.size
+            }
+            val bytes = out.toByteArray()
+            if (bytes.size == totalBytes) bytes else null
+        }.getOrNull()
+    }
+
+    fun clearScreenshotBuffer(shotId: Long) {
+        val service = synchronized(lock) { boundService } ?: return
+        runCatching { service.clearScreenshotBuffer(shotId) }
+    }
+
+    fun saveScreenshotDirect(shotId: Long): String? {
+        val service = synchronized(lock) { boundService } ?: return null
+        return runCatching { service.saveScreenshotDirect(shotId) }.getOrNull()
     }
 
     fun markDisplayAwakeLocally() {

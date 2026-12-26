@@ -16,7 +16,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
@@ -81,8 +80,8 @@ class RedEyeService : Service() {
             exitDisplayBlankMode(restoreHardware = false)
         }
 
-        override fun onScreenshotCaptured(pngPipe: ParcelFileDescriptor) {
-            handleCapturedScreenshot(pngPipe)
+        override fun onScreenshotReady(shotId: Long, totalBytes: Int, error: String?) {
+            handleScreenshotReady(shotId, totalBytes, error)
         }
     }
 
@@ -397,27 +396,53 @@ class RedEyeService : Service() {
         }
     }
 
-    private fun handleCapturedScreenshot(pngPipe: ParcelFileDescriptor) {
+    private fun handleScreenshotReady(shotId: Long, totalBytes: Int, error: String?) {
         Thread({
-            val pngBytes = runCatching {
-                ParcelFileDescriptor.AutoCloseInputStream(pngPipe).use { it.readBytes() }
-            }.getOrNull() ?: return@Thread
+            try {
+                if (shotId <= 0L || totalBytes <= 0) {
+                    showToast(getString(R.string.screenshot_failed_toast, error ?: "capture failed"))
+                    return@Thread
+                }
 
-            val saved = ScreenshotSaver.saveToGallery(this@RedEyeService, pngBytes) ?: return@Thread
-            val thumbnail = ScreenshotSaver.decodeNotificationThumbnail(pngBytes)
-            postScreenshotSavedNotification(saved, thumbnail)
-            mainHandler.post {
-                runCatching {
-                    Toast.makeText(
-                        this@RedEyeService,
-                        R.string.screenshot_saved_toast,
-                        Toast.LENGTH_SHORT
-                    ).show()
+                val pngBytes = ShizukuController.readScreenshotBytes(shotId, totalBytes)
+                if (pngBytes != null && ScreenshotSaver.isValidPng(pngBytes)) {
+                    val saved = ScreenshotSaver.saveToGallery(this@RedEyeService, pngBytes)
+                    if (saved != null) {
+                        val thumbnail = ScreenshotSaver.decodeNotificationThumbnail(pngBytes)
+                        postScreenshotSavedNotification(saved, thumbnail)
+                        showToast(getString(R.string.screenshot_saved_toast))
+                        return@Thread
+                    }
+                }
+
+                // Fallback for Android 7-9 or OEM MediaStore quirks: write directly to /sdcard via Shizuku shell.
+                val directPath = ShizukuController.saveScreenshotDirect(shotId)
+                if (!directPath.isNullOrBlank()) {
+                    showToast(getString(R.string.screenshot_saved_toast))
+                } else {
+                    val reason = when {
+                        pngBytes == null -> "ipc_read_failed"
+                        !ScreenshotSaver.isValidPng(pngBytes) -> "invalid_png"
+                        else -> "save_failed"
+                    }
+                    showToast(getString(R.string.screenshot_failed_toast, reason))
+                }
+            } finally {
+                if (shotId > 0L) {
+                    ShizukuController.clearScreenshotBuffer(shotId)
                 }
             }
         }, "redeye-shot-save").apply {
             isDaemon = true
             start()
+        }
+    }
+
+    private fun showToast(message: String) {
+        mainHandler.post {
+            runCatching {
+                Toast.makeText(this@RedEyeService, message, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 

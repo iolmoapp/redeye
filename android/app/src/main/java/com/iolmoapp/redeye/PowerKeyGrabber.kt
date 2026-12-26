@@ -100,7 +100,7 @@ internal class PowerKeyChordStateMachine(
                     powerChorded = true
                     var triggerScreenshot = false
                     if (otherDown &&
-                        isOnlyVolumeDownActiveLocked() &&
+                        isVolumeDownScreenshotActiveLocked() &&
                         (nowMs - lastScreenshotAtMs) >= screenshotCooldownMs
                     ) {
                         screenshotTriggeredForChord = true
@@ -183,7 +183,7 @@ internal class PowerKeyChordStateMachine(
                 var triggerScreenshot = false
                 if (!screenshotTriggeredForChord &&
                     code == PowerKeyDeviceScanner.KEY_VOLUMEDOWN &&
-                    isOnlyVolumeDownActiveLocked() &&
+                    isVolumeDownScreenshotActiveLocked() &&
                     (nowMs - lastScreenshotAtMs) >= screenshotCooldownMs
                 ) {
                     screenshotTriggeredForChord = true
@@ -201,7 +201,7 @@ internal class PowerKeyChordStateMachine(
                 pendingBlankActive = false
                 var triggerScreenshot = false
                 if (code == PowerKeyDeviceScanner.KEY_VOLUMEDOWN &&
-                    isOnlyVolumeDownActiveLocked() &&
+                    isVolumeDownScreenshotActiveLocked() &&
                     (nowMs - powerUpAtMs) <= postReleaseChordGraceMs &&
                     (nowMs - lastScreenshotAtMs) >= screenshotCooldownMs
                 ) {
@@ -264,11 +264,12 @@ internal class PowerKeyChordStateMachine(
     private fun hasOtherKeyDownLocked(): Boolean =
         pollOtherKeysDown.isNotEmpty() || externalOtherKeysDown.isNotEmpty()
 
-    private fun isOnlyVolumeDownActiveLocked(): Boolean {
-        val all = HashSet<Int>(pollOtherKeysDown.size + externalOtherKeysDown.size)
-        all.addAll(pollOtherKeysDown.keys)
-        all.addAll(externalOtherKeysDown.keys)
-        return all.size == 1 && PowerKeyDeviceScanner.KEY_VOLUMEDOWN in all
+    private fun isVolumeDownScreenshotActiveLocked(): Boolean {
+        val volDown = pollOtherKeysDown.containsKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN) ||
+            externalOtherKeysDown.containsKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN)
+        val volUp = pollOtherKeysDown.containsKey(PowerKeyDeviceScanner.KEY_VOLUMEUP) ||
+            externalOtherKeysDown.containsKey(PowerKeyDeviceScanner.KEY_VOLUMEUP)
+        return volDown && !volUp
     }
 
     companion object {

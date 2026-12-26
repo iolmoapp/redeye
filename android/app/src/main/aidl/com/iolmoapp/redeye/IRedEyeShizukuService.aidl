@@ -24,4 +24,7 @@ interface IRedEyeShizukuService {
     void stopPowerKeyGrab() = 16;
     String getPowerKeyGrabStatus() = 17;
     void setKeepScreenOn(boolean keepScreenOn) = 18;
+    byte[] readScreenshotChunk(long shotId, int offset, int maxLength) = 19;
+    void clearScreenshotBuffer(long shotId) = 20;
+    String saveScreenshotDirect(long shotId) = 21;
 }

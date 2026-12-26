@@ -52,4 +52,5 @@
     <string name="screenshot_saved_text">Tap to view in Gallery</string>
     <string name="screenshot_share_action">Share</string>
     <string name="screenshot_saved_toast">Screenshot saved</string>
+    <string name="screenshot_failed_toast">Screenshot failed: %1$s</string>
 </resources>

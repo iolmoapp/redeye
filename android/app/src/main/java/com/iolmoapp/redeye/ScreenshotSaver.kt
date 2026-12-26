@@ -77,6 +77,7 @@ internal object ScreenshotSaver {
 
         val displayName = buildFileName(timestampMs)
         val resolver = context.applicationContext.contentResolver
+        val collectionUri = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
 
         for (relativePath in pathsToTry) {
             val values = ContentValues().apply {
@@ -89,7 +90,7 @@ internal object ScreenshotSaver {
             }
 
             val uri = runCatching {
-                resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                resolver.insert(collectionUri, values)
             }.getOrNull() ?: continue
 
             val wrote = runCatching {

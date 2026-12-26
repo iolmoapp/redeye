@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.IBinder
 import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.service.quicksettings.Tile
 import android.view.View
 import android.view.WindowManager
@@ -673,6 +672,23 @@ class RedEyeAndroidTest {
         val p10Up = sm.onPowerKey(isDown = false, nowMs = 30_480L, isDisplayBlanked = false)
         assertNotNull("Standalone Power 340ms after VolDown release should blank normally", p10Up.scheduleShortBlankSeq)
         assertTrue(sm.onShortBlankTimerFired(p10Up.scheduleShortBlankSeq!!, nowMs = 30_620L, isDisplayBlanked = false))
+
+        // 10. Stray non-VolUp key does not suppress Power+VolDown screenshot; VolUp+VolDown+Power does
+        sm.onOtherKey(0x008f, isDown = true, fromExternal = true, nowMs = 40_000L, isDisplayBlanked = false)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 40_020L, isDisplayBlanked = false)
+        val p11Down = sm.onPowerKey(isDown = true, nowMs = 40_050L, isDisplayBlanked = false)
+        assertTrue("Stray non-VolUp key must not block Power+VolDown screenshot", p11Down.triggerScreenshotChord)
+        sm.onPowerKey(isDown = false, nowMs = 40_120L, isDisplayBlanked = false)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 40_140L, isDisplayBlanked = false)
+        sm.onOtherKey(0x008f, isDown = false, fromExternal = true, nowMs = 40_150L, isDisplayBlanked = false)
+
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = true, fromExternal = false, nowMs = 42_000L, isDisplayBlanked = false)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 42_010L, isDisplayBlanked = false)
+        val p12Down = sm.onPowerKey(isDown = true, nowMs = 42_040L, isDisplayBlanked = false)
+        assertFalse("Power+VolUp+VolDown must not trigger screenshot", p12Down.triggerScreenshotChord)
+        assertNull(sm.onPowerKey(isDown = false, nowMs = 42_120L, isDisplayBlanked = false).scheduleShortBlankSeq)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 42_140L, isDisplayBlanked = false)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = false, fromExternal = false, nowMs = 42_150L, isDisplayBlanked = false)
     }
 
     @Test
@@ -800,25 +816,44 @@ class RedEyeAndroidTest {
         val thumb = ScreenshotSaver.decodeNotificationThumbnail(pngBytes)
         assertNotNull("Expected valid PNG thumbnail decode", thumb)
 
-        // Verify ParcelFileDescriptor callback transfer works end-to-end without leaking or throwing
-        val pipe = ParcelFileDescriptor.createPipe()
-        val received = mutableListOf<ByteArray>()
+        // Verify chunked Binder byte[] screenshot transfer, buffer cleanup, and direct-save fallback
+        fakeService.bufferedShotId = 42L
+        fakeService.bufferedShotBytes = pngBytes
+        fakeService.maxChunkReturnBytes = 32
+
+        val received = mutableListOf<Triple<Long, Int, String?>>()
         ShizukuController.setHardwareKeyListener(object : ShizukuController.HardwareKeyListener {
             override fun onVolumeChordBlankRequest() = Unit
             override fun onVolumeWakeRequest() = Unit
             override fun onPowerKeyBlankRequest() = Unit
             override fun onPowerKeyWakeRequest() = Unit
-            override fun onScreenshotCaptured(pngPipe: ParcelFileDescriptor) {
-                received.add(ParcelFileDescriptor.AutoCloseInputStream(pngPipe).use { it.readBytes() })
+            override fun onScreenshotReady(shotId: Long, totalBytes: Int, error: String?) {
+                received.add(Triple(shotId, totalBytes, error))
             }
         })
         fakeBackend.binderAlive = true
         fakeBackend.permissionGranted = true
         ShizukuController.applyAwake(app, true)
-        ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(pngBytes) }
-        pipe[0].use { fakeService.registeredCallback?.onScreenshotCaptured(it) }
-        assertEquals(1, received.size)
-        assertTrue(pngBytes.contentEquals(received[0]))
+
+        fakeService.registeredCallback?.onScreenshotReady(42L, pngBytes.size, null)
+        assertEquals(listOf(Triple(42L, pngBytes.size, null)), received)
+
+        val reassembled = ShizukuController.readScreenshotBytes(42L, pngBytes.size)
+        assertNotNull("Expected chunked Binder read to reassemble PNG", reassembled)
+        assertTrue("Expected multi-chunk Binder transfer", fakeService.readChunkCalls >= 2)
+        assertTrue(pngBytes.contentEquals(reassembled!!))
+
+        val directPath = ShizukuController.saveScreenshotDirect(42L)
+        assertEquals("/sdcard/DCIM/Screenshots/Screenshot_test.png", directPath)
+        assertEquals(listOf(42L), fakeService.saveDirectCalls)
+
+        ShizukuController.clearScreenshotBuffer(42L)
+        assertEquals(listOf(42L), fakeService.clearedShotIds)
+        assertNull(ShizukuController.readScreenshotBytes(42L, pngBytes.size))
+
+        fakeService.registeredCallback?.onScreenshotReady(0L, 0, "exit=1:denied")
+        assertEquals(Triple(0L, 0, "exit=1:denied"), received.last())
+
         ShizukuController.applyAwake(app, false)
         ShizukuController.setHardwareKeyListener(null)
     }
@@ -862,6 +897,12 @@ class RedEyeAndroidTest {
         var unregisterClientCalls = 0
         var registeredToken: IBinder? = null
         var registeredCallback: IRedEyeShizukuCallback? = null
+        var bufferedShotId: Long = 0L
+        var bufferedShotBytes: ByteArray? = null
+        var maxChunkReturnBytes: Int = 256 * 1024
+        var readChunkCalls = 0
+        val clearedShotIds = mutableListOf<Long>()
+        val saveDirectCalls = mutableListOf<Long>()
 
         override fun destroy() = Unit
         override fun exit() = Unit
@@ -936,6 +977,28 @@ class RedEyeAndroidTest {
 
         override fun setKeepScreenOn(keepScreenOn: Boolean) {
             keepScreenOnCalls.add(keepScreenOn)
+        }
+
+        override fun readScreenshotChunk(shotId: Long, offset: Int, maxLength: Int): ByteArray? {
+            readChunkCalls++
+            val data = bufferedShotBytes ?: return null
+            if (shotId != bufferedShotId || offset < 0) return null
+            if (offset >= data.size) return ByteArray(0)
+            val len = minOf(maxLength, maxChunkReturnBytes, data.size - offset)
+            return data.copyOfRange(offset, offset + len)
+        }
+
+        override fun clearScreenshotBuffer(shotId: Long) {
+            clearedShotIds.add(shotId)
+            if (shotId == bufferedShotId) {
+                bufferedShotBytes = null
+            }
+        }
+
+        override fun saveScreenshotDirect(shotId: Long): String? {
+            saveDirectCalls.add(shotId)
+            if (shotId != bufferedShotId || bufferedShotBytes == null) return null
+            return "/sdcard/DCIM/Screenshots/Screenshot_test.png"
         }
     }
 

@@ -188,12 +188,13 @@ jobs:
 
           Keep your Mac, Windows PC, Linux laptop, or Android device awake from a single click in your top bar, pull-down Quick Settings, or minimal toggle dashboard.
 
-          ### What's New in v1.2.2
-          - **Android — Working Hardware Screenshots (`Power + Volume Down`) While RedEye Is On (HyperOS / All Android):**
-            - Replaced `KEYCODE_SYSRQ` key injection (which Xiaomi HyperOS ignores/blocks without USB Debugging Security Settings) with direct Shizuku `/system/bin/screencap -p` capture streamed over a `ParcelFileDescriptor` pipe to `RedEyeService`.
-            - Saves full-resolution lossless PNG screenshots directly into `MediaStore` (`DCIM/Screenshots` on Xiaomi/Redmi/POCO, `Pictures/Screenshots` on all other Android devices) with zero storage permissions and instant Gallery indexing.
-            - Posts a silent **Screenshot saved** preview notification (tap to view in Gallery or **Share**) plus a brief confirmation toast.
-          - **Included from v1.2.1:** Multi-button chord detection via passive read-only auxiliary evdev observation (`pmic_resin`, `gpio-keys`, etc.) so Screen-Off Awake only blanks on a standalone Power press.
+          ### What's New in v1.2.3
+          - **Android — Fix `Power + Volume Down` Screenshots Across SELinux / HyperOS 4:**
+            - Replaced cross-domain `ParcelFileDescriptor` pipe transfer (blocked by Android 10–16 SELinux `shell:fifo_file` / `shell:fd` rules between Shizuku UID 2000 and `untrusted_app`) with chunked 256 KB Binder `byte[]` transfer (`readScreenshotChunk` / `clearScreenshotBuffer`).
+            - Added multi-mode `/system/bin/screencap` capture fallback (stdout `-p`, explicit `-d <primaryDisplayId> -p`, and `/data/local/tmp` temp-file capture) plus direct `/sdcard/` shell fallback (`saveScreenshotDirect` + `MediaProvider` scan) if `MediaStore` (`VOLUME_EXTERNAL_PRIMARY`) is unavailable.
+            - Filtered `getevent` chord input to volume keys only and hardened screenshot chord detection (`volDown && !volUp`) so touchscreen/sensor `EV_KEY` events cannot suppress `Power + Volume Down` screenshots.
+            - Added a brief error diagnostic toast if capture or save ever fails so failures are never silent.
+          - **Included from v1.2.1–v1.2.2:** Passive read-only auxiliary evdev chord detection (`pmic_resin`, `gpio-keys`), `DCIM/Screenshots` routing on Xiaomi/Redmi/POCO (`Pictures/Screenshots` elsewhere), and silent preview notification with View & Share actions.
 
           ### Included from v1.2
           - **Native Switch Widgets & Control Center Toggles (All Platforms):**
