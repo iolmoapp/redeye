@@ -3,13 +3,11 @@ package com.iolmoapp.redeye
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.os.IBinder
 import android.os.Looper
 import android.service.quicksettings.Tile
 import android.view.View
 import android.view.WindowManager
-import java.io.ByteArrayOutputStream
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -41,6 +39,7 @@ class RedEyeAndroidTest {
     fun setUp() {
         app = RuntimeEnvironment.getApplication()
         RedEyeState.resetForTest()
+        RedEyeState.setAwakeDesired(app, false)
         RedEyeState.setTileAdded(app, false)
         RedEyeState.setTileAutoPrompted(app, false)
         RedEyeState.setKeepScreenOn(app, false)
@@ -88,6 +87,12 @@ class RedEyeAndroidTest {
         val notification = shadowService.lastForegroundNotification
         assertNotNull("Expected foreground notification", notification)
         assertTrue("Expected Screen Off + Turn Off actions on notification", (notification.actions?.size ?: 0) >= 2)
+        assertNotNull("Expected deleteIntent for dismiss recovery", notification.deleteIntent)
+        assertTrue(
+            "Expected FLAG_NO_CLEAR on persistent notification",
+            (notification.flags and android.app.Notification.FLAG_NO_CLEAR) != 0
+        )
+        assertTrue("Expected awakeDesired persisted while active", RedEyeState.isAwakeDesired(app))
 
         val stopIntent = Intent(app, RedEyeService::class.java).apply {
             action = RedEyeService.ACTION_STOP
@@ -95,6 +100,7 @@ class RedEyeAndroidTest {
         controller.get().onStartCommand(stopIntent, 0, 2)
 
         assertFalse("Expected sleep enabled after ACTION_STOP", RedEyeState.isAwake)
+        assertFalse("Expected awakeDesired cleared after ACTION_STOP", RedEyeState.isAwakeDesired(app))
         assertFalse("Expected Shizuku Doze restored after ACTION_STOP", RedEyeState.isShizukuDozeDisabled)
         assertFalse("Expected Power-key grab released after ACTION_STOP", RedEyeState.isPowerKeyGrabbed)
         assertFalse("Expected WakeLock to be released", wakeLock.isHeld)
@@ -442,7 +448,7 @@ class RedEyeAndroidTest {
     }
 
     @Test
-    fun tileServiceTogglesAwakeStateAndUpdatesQuickSettingsTile() {
+    fun tileServiceCyclesThreeStepsAndUpdatesQuickSettingsTile() {
         val tileService = Robolectric.buildService(RedEyeTileService::class.java)
             .create()
             .get()
@@ -454,29 +460,36 @@ class RedEyeAndroidTest {
         assertEquals(Tile.STATE_INACTIVE, tileService.qsTile.state)
         assertEquals("Sleep Enabled", tileService.qsTile.subtitle?.toString())
 
-        // Tap tile ON
+        // Step 1: Off -> Kernel Awake
         tileService.onClick()
         assertEquals(Tile.STATE_ACTIVE, tileService.qsTile.state)
-        assertEquals("Staying Awake", tileService.qsTile.subtitle?.toString())
+        assertEquals("Kernel Awake", tileService.qsTile.subtitle?.toString())
+        assertFalse(RedEyeState.isKeepScreenOn(app))
 
         val startedIntent = shadowOf(app).nextStartedService
-        assertNotNull("Tile ON click should start RedEyeService", startedIntent)
+        assertNotNull("Tile tap 1 should start RedEyeService", startedIntent)
         assertEquals(RedEyeService::class.java.name, startedIntent.component?.className)
         assertEquals(RedEyeService.ACTION_START, startedIntent.action)
-
-        // Subtitle reflects Keep Screen On when enabled
-        RedEyeState.setKeepScreenOn(app, true)
         RedEyeState.setAwake(app, true)
-        tileService.syncTile(awake = true)
-        assertEquals("Staying Awake · Screen On", tileService.qsTile.subtitle?.toString())
 
-        // Tap tile OFF
+        // Step 2: Kernel Awake -> Kernel + Screen
+        tileService.onClick()
+        assertEquals(Tile.STATE_ACTIVE, tileService.qsTile.state)
+        assertEquals("Kernel + Screen", tileService.qsTile.subtitle?.toString())
+        assertTrue(RedEyeState.isKeepScreenOn(app))
+
+        val keepScreenIntent = shadowOf(app).nextStartedService
+        assertNotNull("Tile tap 2 should update Keep Screen On", keepScreenIntent)
+        assertEquals(RedEyeService.ACTION_UPDATE_KEEP_SCREEN_ON, keepScreenIntent.action)
+
+        // Step 3: Kernel + Screen -> Off
         tileService.onClick()
         assertEquals(Tile.STATE_INACTIVE, tileService.qsTile.state)
         assertEquals("Sleep Enabled", tileService.qsTile.subtitle?.toString())
+        assertFalse(RedEyeState.isKeepScreenOn(app))
 
         val stoppedIntent = shadowOf(app).nextStoppedService
-        assertNotNull("Tile OFF click should stop RedEyeService", stoppedIntent)
+        assertNotNull("Tile tap 3 should stop RedEyeService", stoppedIntent)
         assertEquals(RedEyeService::class.java.name, stoppedIntent.component?.className)
 
         tileService.onTileRemoved()
@@ -537,15 +550,21 @@ class RedEyeAndroidTest {
                 KEY (0001): 0074
               input props:
                 <none>
+            add device 6: /dev/input/event10
+              name:     "redeye_pwr_passthrough"
+              events:
+                KEY (0001): 0074
+              input props:
+                <none>
         """.trimIndent()
 
         val parsed = PowerKeyDeviceScanner.parseGetEventCapabilities(sampleGetEventP)
-        assertEquals(5, parsed.size)
+        assertEquals(6, parsed.size)
 
         val selected = PowerKeyDeviceScanner.selectSafePowerKeyDevices(parsed)
         assertEquals(listOf("/dev/input/event1"), selected.map { it.path })
 
-        // Verify touchscreen and fingerprint uinput are rejected even without pmic_pwrkey
+        // Verify touchscreen, fingerprint uinput, and RedEye's own uinput passthrough are rejected even without pmic_pwrkey
         val withoutPmic = parsed.filterNot { it.path == "/dev/input/event1" }
         val fallbackSelected = PowerKeyDeviceScanner.selectSafePowerKeyDevices(withoutPmic)
         assertEquals(listOf("/dev/input/event3"), fallbackSelected.map { it.path })
@@ -579,116 +598,121 @@ class RedEyeAndroidTest {
     }
 
     @Test
-    fun powerKeyStateMachineBlanksOnlyOnStandalonePowerAndSuppressesScreenshotAndButtonChords() {
+    fun powerKeyStateMachineRemapsOnlyStandaloneShortClickAndForwardsChordsAndLongPress() {
         val sm = PowerKeyChordStateMachine()
 
-        // 1. Standalone short Power press -> schedules blank, fires after post-release grace window
+        // 1. Standalone short Power press -> NOT forwarded to OS, blanks after post-release grace window
         val d1Down = sm.onPowerKey(isDown = true, nowMs = 1000L, isDisplayBlanked = false)
-        assertTrue(d1Down.scheduleLongPress)
-        assertFalse(d1Down.triggerScreenshotChord)
+        assertNotNull("Expected hold-passthrough timer armed on Power DOWN", d1Down.scheduleHoldPassthroughSeq)
+        assertFalse("Standalone Power DOWN must not immediately forward to OS", d1Down.emitOsPowerDown)
         val d1Up = sm.onPowerKey(isDown = false, nowMs = 1120L, isDisplayBlanked = false)
+        assertTrue(d1Up.cancelHoldPassthrough)
+        assertFalse(d1Up.emitOsPowerUp)
         assertNotNull("Expected standalone short Power press to schedule blank", d1Up.scheduleShortBlankSeq)
-        assertTrue(sm.onShortBlankTimerFired(d1Up.scheduleShortBlankSeq!!, nowMs = 1250L, isDisplayBlanked = false))
+        assertTrue(sm.onShortBlankTimerFired(d1Up.scheduleShortBlankSeq!!, nowMs = 1230L, isDisplayBlanked = false))
 
-        // 2. VolDown held first, then Power (screenshot chord) -> no blank, no long-press, triggers screenshot once
+        // 2. VolDown held first, then Power -> immediately forwards KEY_POWER DOWN & UP to OS (native screenshot animation), NO blank
         val v2Down = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 2000L, isDisplayBlanked = false)
-        assertFalse(v2Down.triggerScreenshotChord)
+        assertFalse(v2Down.emitOsPowerDown)
         val p2Down = sm.onPowerKey(isDown = true, nowMs = 2040L, isDisplayBlanked = false)
-        assertFalse("Should not schedule long-press during screenshot chord", p2Down.scheduleLongPress)
-        assertTrue("Expected screenshot chord when VolDown + Power overlap", p2Down.triggerScreenshotChord)
-        assertFalse("Long-press timer must be suppressed during chord", sm.onLongPressTimerFired(nowMs = 2700L))
+        assertTrue("VolDown + Power must immediately emit OS KEY_POWER DOWN", p2Down.emitOsPowerDown)
+        assertNull("Should not arm hold timer when already forwarded as chord", p2Down.scheduleHoldPassthroughSeq)
         val p2Up = sm.onPowerKey(isDown = false, nowMs = 2150L, isDisplayBlanked = false)
-        assertNull("Must NOT blank screen after VolDown + Power screenshot", p2Up.scheduleShortBlankSeq)
+        assertTrue("Releasing chorded Power must emit OS KEY_POWER UP immediately", p2Up.emitOsPowerUp)
+        assertNull("Must NOT blank screen after VolDown + Power chord", p2Up.scheduleShortBlankSeq)
         sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 2180L, isDisplayBlanked = false)
 
-        // 3. Power pressed first, then VolDown -> cancels long-press, triggers screenshot once, no blank on release
+        // 3. Power pressed first, then VolDown -> cancels hold timer, immediately forwards KEY_POWER DOWN & UP to OS, NO blank
         val p3Down = sm.onPowerKey(isDown = true, nowMs = 3000L, isDisplayBlanked = false)
-        assertTrue(p3Down.scheduleLongPress)
+        assertNotNull(p3Down.scheduleHoldPassthroughSeq)
+        assertFalse(p3Down.emitOsPowerDown)
         val v3Down = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 3050L, isDisplayBlanked = false)
-        assertTrue(v3Down.cancelLongPress)
-        assertTrue(v3Down.triggerScreenshotChord)
-        assertTrue(v3Down.suppressGrabbedKeyForward)
-        // Secondary external getevent report of same VolDown press must NOT double-trigger screenshot
+        assertTrue(v3Down.cancelHoldPassthrough)
+        assertTrue("Power then VolDown must immediately emit OS KEY_POWER DOWN", v3Down.emitOsPowerDown)
+        // Duplicate external getevent stream must NOT emit a second DOWN
         val v3Ext = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = true, nowMs = 3060L, isDisplayBlanked = false)
-        assertFalse(v3Ext.triggerScreenshotChord)
+        assertFalse(v3Ext.emitOsPowerDown)
         val p3Up = sm.onPowerKey(isDown = false, nowMs = 3160L, isDisplayBlanked = false)
-        assertNull("Must NOT blank screen after Power + VolDown screenshot", p3Up.scheduleShortBlankSeq)
+        assertTrue(p3Up.emitOsPowerUp)
+        assertNull("Must NOT blank screen after Power + VolDown chord", p3Up.scheduleShortBlankSeq)
         sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 3190L, isDisplayBlanked = false)
         sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = true, nowMs = 3195L, isDisplayBlanked = false)
 
-        // 4. Staggered screenshot: Power released 50ms BEFORE VolDown arrives (within 120ms grace window) -> cancels pending blank
+        // 4. Staggered screenshot: Power released 50ms BEFORE VolDown arrives (within grace window) -> cancels blank & pulses OS KEY_POWER
         sm.onPowerKey(isDown = true, nowMs = 4000L, isDisplayBlanked = false)
-        val p4Up = sm.onPowerKey(isDown = false, nowMs = 4080L, isDisplayBlanked = false)
+        val p4Up = sm.onPowerKey(isDown = false, nowMs = 4070L, isDisplayBlanked = false)
         assertNotNull(p4Up.scheduleShortBlankSeq)
-        val v4Late = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 4130L, isDisplayBlanked = false)
+        val v4Late = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 4120L, isDisplayBlanked = false)
         assertTrue("Late VolDown within grace window must cancel pending blank", v4Late.cancelPendingBlank)
-        assertTrue(v4Late.triggerScreenshotChord)
-        assertFalse("Cancelled blank timer must not fire", sm.onShortBlankTimerFired(p4Up.scheduleShortBlankSeq!!, nowMs = 4210L, isDisplayBlanked = false))
+        assertTrue("Late VolDown within grace window must pulse OS KEY_POWER for native combo", v4Late.emitOsPowerPulse)
+        assertFalse("Cancelled blank timer must not fire", sm.onShortBlankTimerFired(p4Up.scheduleShortBlankSeq!!, nowMs = 4200L, isDisplayBlanked = false))
         sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 4230L, isDisplayBlanked = false)
 
-        // 5. Power + VolUp or Power + arbitrary hardware button (KEY_CAMERA) -> no blank and no screenshot
-        sm.onPowerKey(isDown = true, nowMs = 5000L, isDisplayBlanked = false)
-        val vu5 = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = true, fromExternal = false, nowMs = 5040L, isDisplayBlanked = false)
-        assertTrue(vu5.cancelLongPress)
-        assertFalse(vu5.triggerScreenshotChord)
-        assertNull(sm.onPowerKey(isDown = false, nowMs = 5150L, isDisplayBlanked = false).scheduleShortBlankSeq)
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = false, fromExternal = false, nowMs = 5180L, isDisplayBlanked = false)
+        // 5. Long press Power alone (released early at 500ms after 260ms hold passthrough) -> delays OS UP so OS/Tasker sees >=600ms long press (never sleeps)
+        val p5Down = sm.onPowerKey(isDown = true, nowMs = 5000L, isDisplayBlanked = false)
+        val holdSeq5 = p5Down.scheduleHoldPassthroughSeq!!
+        val holdFired5 = sm.onHoldPassthroughTimerFired(holdSeq5, nowMs = 5260L)
+        assertTrue("Holding Power past 260ms must emit OS KEY_POWER DOWN", holdFired5.emitOsPowerDown)
+        val p5EarlyUp = sm.onPowerKey(isDown = false, nowMs = 5500L, isDisplayBlanked = false)
+        assertFalse("Early release after hold passthrough must delay OS UP so Android doesn't sleep", p5EarlyUp.emitOsPowerUp)
+        assertEquals(360L, p5EarlyUp.scheduleOsPowerUpDelayMs)
+        assertNotNull(p5EarlyUp.scheduleOsPowerUpSeq)
+        assertNull("Long press must NEVER blank screen", p5EarlyUp.scheduleShortBlankSeq)
+        assertTrue(sm.onDelayedOsPowerUpTimerFired(p5EarlyUp.scheduleOsPowerUpSeq!!))
 
-        sm.onOtherKey(212, isDown = true, fromExternal = false, nowMs = 6000L, isDisplayBlanked = false) // KEY_CAMERA
-        val p6Down = sm.onPowerKey(isDown = true, nowMs = 6030L, isDisplayBlanked = false)
-        assertFalse(p6Down.triggerScreenshotChord)
-        assertNull(sm.onPowerKey(isDown = false, nowMs = 6120L, isDisplayBlanked = false).scheduleShortBlankSeq)
-        sm.onOtherKey(212, isDown = false, fromExternal = false, nowMs = 6160L, isDisplayBlanked = false)
+        // 6. Very long press Power alone (held 1200ms) -> emits OS UP immediately on release
+        val p6Down = sm.onPowerKey(isDown = true, nowMs = 7000L, isDisplayBlanked = false)
+        assertTrue(sm.onHoldPassthroughTimerFired(p6Down.scheduleHoldPassthroughSeq!!, nowMs = 7260L).emitOsPowerDown)
+        val p6Up = sm.onPowerKey(isDown = false, nowMs = 8200L, isDisplayBlanked = false)
+        assertTrue("Release after >=600ms OS hold should emit OS KEY_POWER UP immediately", p6Up.emitOsPowerUp)
+        assertNull(p6Up.scheduleOsPowerUpDelayMs)
+        assertNull(p6Up.scheduleShortBlankSeq)
 
-        // 6. Touchscreen BTN_TOUCH (0x14a) during Power press must NOT suppress blanking
-        sm.onOtherKey(0x14a, isDown = true, fromExternal = false, nowMs = 7000L, isDisplayBlanked = false)
-        sm.onPowerKey(isDown = true, nowMs = 7020L, isDisplayBlanked = false)
-        val p7Up = sm.onPowerKey(isDown = false, nowMs = 7100L, isDisplayBlanked = false)
-        assertNotNull("Touchscreen contact must not block standalone Power blank", p7Up.scheduleShortBlankSeq)
-        assertTrue(sm.onShortBlankTimerFired(p7Up.scheduleShortBlankSeq!!, nowMs = 7230L, isDisplayBlanked = false))
-        sm.onOtherKey(0x14a, isDown = false, fromExternal = false, nowMs = 7250L, isDisplayBlanked = false)
+        // 7. Power + VolUp or Power + arbitrary hardware button (KEY_CAMERA) -> forwards to OS, no blank
+        sm.onPowerKey(isDown = true, nowMs = 9000L, isDisplayBlanked = false)
+        val vu7 = sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = true, fromExternal = false, nowMs = 9040L, isDisplayBlanked = false)
+        assertTrue(vu7.emitOsPowerDown)
+        val p7Up = sm.onPowerKey(isDown = false, nowMs = 9150L, isDisplayBlanked = false)
+        assertTrue(p7Up.emitOsPowerUp)
+        assertNull(p7Up.scheduleShortBlankSeq)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = false, fromExternal = false, nowMs = 9180L, isDisplayBlanked = false)
 
-        // 7. While display is already blanked, Power ALWAYS wakes even if another key is held
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = true, nowMs = 8000L, isDisplayBlanked = true)
-        val wakeDecision = sm.onPowerKey(isDown = true, nowMs = 8050L, isDisplayBlanked = true)
+        sm.onOtherKey(212, isDown = true, fromExternal = false, nowMs = 10_000L, isDisplayBlanked = false) // KEY_CAMERA
+        val p8Down = sm.onPowerKey(isDown = true, nowMs = 10_030L, isDisplayBlanked = false)
+        assertTrue(p8Down.emitOsPowerDown)
+        val p8Up = sm.onPowerKey(isDown = false, nowMs = 10_120L, isDisplayBlanked = false)
+        assertTrue(p8Up.emitOsPowerUp)
+        assertNull(p8Up.scheduleShortBlankSeq)
+        sm.onOtherKey(212, isDown = false, fromExternal = false, nowMs = 10_160L, isDisplayBlanked = false)
+
+        // 8. Touchscreen BTN_TOUCH (0x14a) during Power press must NOT forward Power or suppress blanking
+        sm.onOtherKey(0x14a, isDown = true, fromExternal = false, nowMs = 11_000L, isDisplayBlanked = false)
+        val p9Down = sm.onPowerKey(isDown = true, nowMs = 11_020L, isDisplayBlanked = false)
+        assertFalse(p9Down.emitOsPowerDown)
+        val p9Up = sm.onPowerKey(isDown = false, nowMs = 11_100L, isDisplayBlanked = false)
+        assertNotNull("Touchscreen contact must not block standalone Power blank", p9Up.scheduleShortBlankSeq)
+        assertTrue(sm.onShortBlankTimerFired(p9Up.scheduleShortBlankSeq!!, nowMs = 11_210L, isDisplayBlanked = false))
+        sm.onOtherKey(0x14a, isDown = false, fromExternal = false, nowMs = 11_250L, isDisplayBlanked = false)
+
+        // 9. While display is already blanked, Power ALWAYS wakes even if another key is held
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = true, nowMs = 12_000L, isDisplayBlanked = true)
+        val wakeDecision = sm.onPowerKey(isDown = true, nowMs = 12_050L, isDisplayBlanked = true)
         assertTrue("Power must always wake a blanked display", wakeDecision.triggerPowerWake)
-        assertNull(sm.onPowerKey(isDown = false, nowMs = 8150L, isDisplayBlanked = false).scheduleShortBlankSeq)
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = true, nowMs = 8180L, isDisplayBlanked = false)
+        assertFalse(wakeDecision.emitOsPowerDown)
+        assertNull(sm.onPowerKey(isDown = false, nowMs = 12_150L, isDisplayBlanked = false).scheduleShortBlankSeq)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = true, nowMs = 12_180L, isDisplayBlanked = false)
 
-        // 8. Stale key missing UP event expires after STALE_KEY_TIMEOUT_MS so Power blanking recovers
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = true, fromExternal = false, nowMs = 10_000L, isDisplayBlanked = false)
-        sm.onPowerKey(isDown = true, nowMs = 25_000L, isDisplayBlanked = false)
-        val p9Up = sm.onPowerKey(isDown = false, nowMs = 25_100L, isDisplayBlanked = false)
-        assertNotNull("Expired stale key should not permanently block Power blank", p9Up.scheduleShortBlankSeq)
-        assertTrue(sm.onShortBlankTimerFired(p9Up.scheduleShortBlankSeq!!, nowMs = 25_230L, isDisplayBlanked = false))
+        // 10. Pre-press grace window: VolDown released 40ms before Power suppresses blank without forwarding short press to OS
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 20_000L, isDisplayBlanked = false)
+        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 20_060L, isDisplayBlanked = false)
+        val p10Down = sm.onPowerKey(isDown = true, nowMs = 20_100L, isDisplayBlanked = false)
+        assertFalse("Must not forward standalone Power to OS after VolDown already released", p10Down.emitOsPowerDown)
+        assertNull("Power pressed 40ms after VolDown release should not blank", sm.onPowerKey(isDown = false, nowMs = 20_180L, isDisplayBlanked = false).scheduleShortBlankSeq)
 
-        // 9. Pre-press grace window: VolDown released 40ms before Power suppresses blank; 300ms pause allows blank
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 30_000L, isDisplayBlanked = false)
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 30_060L, isDisplayBlanked = false)
-        sm.onPowerKey(isDown = true, nowMs = 30_100L, isDisplayBlanked = false)
-        assertNull("Power pressed 40ms after VolDown release should not blank", sm.onPowerKey(isDown = false, nowMs = 30_180L, isDisplayBlanked = false).scheduleShortBlankSeq)
-
-        sm.onPowerKey(isDown = true, nowMs = 30_400L, isDisplayBlanked = false)
-        val p10Up = sm.onPowerKey(isDown = false, nowMs = 30_480L, isDisplayBlanked = false)
-        assertNotNull("Standalone Power 340ms after VolDown release should blank normally", p10Up.scheduleShortBlankSeq)
-        assertTrue(sm.onShortBlankTimerFired(p10Up.scheduleShortBlankSeq!!, nowMs = 30_620L, isDisplayBlanked = false))
-
-        // 10. Stray non-VolUp key does not suppress Power+VolDown screenshot; VolUp+VolDown+Power does
-        sm.onOtherKey(0x008f, isDown = true, fromExternal = true, nowMs = 40_000L, isDisplayBlanked = false)
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 40_020L, isDisplayBlanked = false)
-        val p11Down = sm.onPowerKey(isDown = true, nowMs = 40_050L, isDisplayBlanked = false)
-        assertTrue("Stray non-VolUp key must not block Power+VolDown screenshot", p11Down.triggerScreenshotChord)
-        sm.onPowerKey(isDown = false, nowMs = 40_120L, isDisplayBlanked = false)
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 40_140L, isDisplayBlanked = false)
-        sm.onOtherKey(0x008f, isDown = false, fromExternal = true, nowMs = 40_150L, isDisplayBlanked = false)
-
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = true, fromExternal = false, nowMs = 42_000L, isDisplayBlanked = false)
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = true, fromExternal = false, nowMs = 42_010L, isDisplayBlanked = false)
-        val p12Down = sm.onPowerKey(isDown = true, nowMs = 42_040L, isDisplayBlanked = false)
-        assertFalse("Power+VolUp+VolDown must not trigger screenshot", p12Down.triggerScreenshotChord)
-        assertNull(sm.onPowerKey(isDown = false, nowMs = 42_120L, isDisplayBlanked = false).scheduleShortBlankSeq)
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN, isDown = false, fromExternal = false, nowMs = 42_140L, isDisplayBlanked = false)
-        sm.onOtherKey(PowerKeyDeviceScanner.KEY_VOLUMEUP, isDown = false, fromExternal = false, nowMs = 42_150L, isDisplayBlanked = false)
+        sm.onPowerKey(isDown = true, nowMs = 20_400L, isDisplayBlanked = false)
+        val p11Up = sm.onPowerKey(isDown = false, nowMs = 20_480L, isDisplayBlanked = false)
+        assertNotNull("Standalone Power 340ms after VolDown release should blank normally", p11Up.scheduleShortBlankSeq)
+        assertTrue(sm.onShortBlankTimerFired(p11Up.scheduleShortBlankSeq!!, nowMs = 20_600L, isDisplayBlanked = false))
     }
 
     @Test
@@ -754,35 +778,45 @@ class RedEyeAndroidTest {
     }
 
     @Test
-    fun appWidgetProviderTogglesServiceAndBuildsRemoteViews() {
+    fun appWidgetProviderCyclesThreeModesAndBuildsRemoteViews() {
         val provider = RedEyeAppWidgetProvider()
 
-        // Tap widget when sleep enabled -> starts RedEyeService
+        // Step 1: Off -> Kernel Awake
         provider.onReceive(app, Intent(app, RedEyeAppWidgetProvider::class.java).apply {
             action = RedEyeAppWidgetProvider.ACTION_TOGGLE
         })
         val started = shadowOf(app).nextStartedService
-        assertNotNull("Expected widget tap to start RedEyeService", started)
+        assertNotNull("Expected widget tap 1 to start RedEyeService", started)
         assertEquals(RedEyeService.ACTION_START, started.action)
-
-        // Verify RemoteViews inflate cleanly in both sleep and awake (+ keepScreenOn) states
-        val awakeViews = RedEyeAppWidgetProvider.buildRemoteViews(app, awake = true, keepScreenOn = true)
-        val awakeView = awakeViews.apply(app, android.widget.FrameLayout(app))
-        val statusText = awakeView.findViewById<android.widget.TextView>(R.id.widget_status)
-        assertEquals("Staying Awake · Screen On", statusText.text.toString())
-
-        // Tap widget while awake -> stops RedEyeService
+        assertFalse(RedEyeState.isKeepScreenOn(app))
         RedEyeState.setAwake(app, true)
+
+        // Step 2: Kernel Awake -> Kernel + Screen
+        provider.onReceive(app, Intent(app, RedEyeAppWidgetProvider::class.java).apply {
+            action = RedEyeAppWidgetProvider.ACTION_TOGGLE
+        })
+        val screenOnIntent = shadowOf(app).nextStartedService
+        assertNotNull("Expected widget tap 2 to enable Keep Screen On", screenOnIntent)
+        assertEquals(RedEyeService.ACTION_UPDATE_KEEP_SCREEN_ON, screenOnIntent.action)
+        assertTrue(RedEyeState.isKeepScreenOn(app))
+
+        // Step 3: Kernel + Screen -> Off
         provider.onReceive(app, Intent(app, RedEyeAppWidgetProvider::class.java).apply {
             action = RedEyeAppWidgetProvider.ACTION_TOGGLE
         })
         val stopped = shadowOf(app).nextStoppedService
-        assertNotNull("Expected second widget tap to stop RedEyeService", stopped)
+        assertNotNull("Expected widget tap 3 to stop RedEyeService", stopped)
+        assertFalse(RedEyeState.isKeepScreenOn(app))
 
+        // Verify RemoteViews inflate cleanly in all 3 modes
         val sleepViews = RedEyeAppWidgetProvider.buildRemoteViews(app, awake = false, keepScreenOn = false)
-        val sleepView = sleepViews.apply(app, android.widget.FrameLayout(app))
-        val sleepStatus = sleepView.findViewById<android.widget.TextView>(R.id.widget_status)
-        assertEquals("Sleep Enabled", sleepStatus.text.toString())
+        assertEquals("Sleep Enabled", sleepViews.apply(app, android.widget.FrameLayout(app)).findViewById<android.widget.TextView>(R.id.widget_status).text.toString())
+
+        val kernelViews = RedEyeAppWidgetProvider.buildRemoteViews(app, awake = true, keepScreenOn = false)
+        assertEquals("Kernel Awake", kernelViews.apply(app, android.widget.FrameLayout(app)).findViewById<android.widget.TextView>(R.id.widget_status).text.toString())
+
+        val screenViews = RedEyeAppWidgetProvider.buildRemoteViews(app, awake = true, keepScreenOn = true)
+        assertEquals("Kernel + Screen", screenViews.apply(app, android.widget.FrameLayout(app)).findViewById<android.widget.TextView>(R.id.widget_status).text.toString())
     }
 
     @Test
@@ -793,69 +827,59 @@ class RedEyeAndroidTest {
     }
 
     @Test
-    fun screenshotSaverValidatesPngRoutesXiaomiDcimAndDecodesThumbnail() {
-        assertEquals("DCIM/Screenshots", ScreenshotSaver.preferredRelativePath(manufacturer = "Xiaomi", brand = "Xiaomi"))
-        assertEquals("DCIM/Screenshots", ScreenshotSaver.preferredRelativePath(manufacturer = "Xiaomi", brand = "Redmi"))
-        assertEquals("DCIM/Screenshots", ScreenshotSaver.preferredRelativePath(manufacturer = "Xiaomi", brand = "POCO"))
-        assertEquals("Pictures/Screenshots", ScreenshotSaver.preferredRelativePath(manufacturer = "Google", brand = "google"))
-        assertEquals("Pictures/Screenshots", ScreenshotSaver.preferredRelativePath(manufacturer = "samsung", brand = "samsung"))
-
-        assertFalse(ScreenshotSaver.isValidPng(ByteArray(0)))
-        assertFalse(ScreenshotSaver.isValidPng("not a png".toByteArray()))
-        assertNull(ScreenshotSaver.saveToGallery(app, "not a png".toByteArray()))
-
-        val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
-        val out = ByteArrayOutputStream()
-        assertTrue(bmp.compress(Bitmap.CompressFormat.PNG, 100, out))
-        val pngBytes = out.toByteArray()
-
-        assertTrue(ScreenshotSaver.isValidPng(pngBytes))
-        assertTrue(ScreenshotSaver.buildFileName(1_700_000_000_000L).startsWith("Screenshot_"))
-        assertTrue(ScreenshotSaver.buildFileName(1_700_000_000_000L).endsWith(".png"))
-
-        val thumb = ScreenshotSaver.decodeNotificationThumbnail(pngBytes)
-        assertNotNull("Expected valid PNG thumbnail decode", thumb)
-
-        // Verify chunked Binder byte[] screenshot transfer, buffer cleanup, and direct-save fallback
-        fakeService.bufferedShotId = 42L
-        fakeService.bufferedShotBytes = pngBytes
-        fakeService.maxChunkReturnBytes = 32
-
-        val received = mutableListOf<Triple<Long, Int, String?>>()
-        ShizukuController.setHardwareKeyListener(object : ShizukuController.HardwareKeyListener {
-            override fun onVolumeChordBlankRequest() = Unit
-            override fun onVolumeWakeRequest() = Unit
-            override fun onPowerKeyBlankRequest() = Unit
-            override fun onPowerKeyWakeRequest() = Unit
-            override fun onScreenshotReady(shotId: Long, totalBytes: Int, error: String?) {
-                received.add(Triple(shotId, totalBytes, error))
-            }
-        })
+    fun persistentServiceRecoversFromUnexpectedDestroyAndStickyRestartWhileAwakeDesired() {
         fakeBackend.binderAlive = true
         fakeBackend.permissionGranted = true
-        ShizukuController.applyAwake(app, true)
 
-        fakeService.registeredCallback?.onScreenshotReady(42L, pngBytes.size, null)
-        assertEquals(listOf(Triple(42L, pngBytes.size, null)), received)
+        val startIntent = Intent(app, RedEyeService::class.java).apply {
+            action = RedEyeService.ACTION_START
+        }
+        val controller = Robolectric.buildService(RedEyeService::class.java, startIntent)
+            .create()
+            .startCommand(0, 1)
 
-        val reassembled = ShizukuController.readScreenshotBytes(42L, pngBytes.size)
-        assertNotNull("Expected chunked Binder read to reassemble PNG", reassembled)
-        assertTrue("Expected multi-chunk Binder transfer", fakeService.readChunkCalls >= 2)
-        assertTrue(pngBytes.contentEquals(reassembled!!))
+        assertTrue(RedEyeState.isAwakeDesired(app))
 
-        val directPath = ShizukuController.saveScreenshotDirect(42L)
-        assertEquals("/sdcard/DCIM/Screenshots/Screenshot_test.png", directPath)
-        assertEquals(listOf(42L), fakeService.saveDirectCalls)
+        // Task swipe keeps awakeDesired=true and never shuts off Shizuku
+        controller.get().onTaskRemoved(Intent())
+        assertTrue(RedEyeState.isAwakeDesired(app))
+        assertEquals(0, fakeService.enableDozeCalls)
 
-        ShizukuController.clearScreenshotBuffer(42L)
-        assertEquals(listOf(42L), fakeService.clearedShotIds)
-        assertNull(ShizukuController.readScreenshotBytes(42L, pngBytes.size))
+        // Unexpected OS kill (onDestroy without ACTION_STOP) preserves awakeDesired and does not disable Shizuku Doze
+        controller.destroy()
+        assertTrue("Unexpected kill must keep awakeDesired=true for recovery", RedEyeState.isAwakeDesired(app))
+        assertEquals("Unexpected kill must not call enableDoze", 0, fakeService.enableDozeCalls)
 
-        fakeService.registeredCallback?.onScreenshotReady(0L, 0, "exit=1:denied")
-        assertEquals(Triple(0L, 0, "exit=1:denied"), received.last())
+        // START_STICKY null-intent restart brings RedEyeService right back up
+        val restarted = Robolectric.buildService(RedEyeService::class.java, null)
+            .create()
+            .startCommand(0, 2)
+        assertTrue("START_STICKY restart should restore awake state", RedEyeState.isAwake)
+        assertNotNull(shadowOf(restarted.get()).lastForegroundNotification)
 
-        ShizukuController.applyAwake(app, false)
-        ShizukuController.setHardwareKeyListener(null)
+        // Recovery receiver ensures service when awakeDesired=true
+        RedEyeRecoveryReceiver().onReceive(app, Intent(RedEyeService.ACTION_ENSURE_SERVICE))
+        val ensured = shadowOf(app).nextStartedService
+        assertNotNull(ensured)
+        assertEquals(RedEyeService.ACTION_ENSURE_SERVICE, ensured.action)
+
+        // Explicit ACTION_STOP clears awakeDesired and shuts down Shizuku cleanly
+        restarted.get().onStartCommand(
+            Intent(app, RedEyeService::class.java).apply { action = RedEyeService.ACTION_STOP },
+            0,
+            3
+        )
+        assertFalse(RedEyeState.isAwakeDesired(app))
+        assertFalse(RedEyeState.isAwake)
+        assertEquals(1, fakeService.enableDozeCalls)
+    }
+
+    @Test
+    fun uinputEmitterFormatsValidRegisterAndInjectCommands() {
+        assertTrue(UinputPowerEmitter.REGISTER_COMMAND.contains("\"name\":\"redeye_pwr_passthrough\""))
+        assertTrue(UinputPowerEmitter.REGISTER_COMMAND.contains("\"type\":101,\"data\":[116]"))
+        assertTrue(UinputPowerEmitter.INJECT_POWER_DOWN.contains("[1,116,1,0,0,0]"))
+        assertTrue(UinputPowerEmitter.INJECT_POWER_UP.contains("[1,116,0,0,0,0]"))
     }
 
     @Test
@@ -897,12 +921,6 @@ class RedEyeAndroidTest {
         var unregisterClientCalls = 0
         var registeredToken: IBinder? = null
         var registeredCallback: IRedEyeShizukuCallback? = null
-        var bufferedShotId: Long = 0L
-        var bufferedShotBytes: ByteArray? = null
-        var maxChunkReturnBytes: Int = 256 * 1024
-        var readChunkCalls = 0
-        val clearedShotIds = mutableListOf<Long>()
-        val saveDirectCalls = mutableListOf<Long>()
 
         override fun destroy() = Unit
         override fun exit() = Unit
@@ -977,28 +995,6 @@ class RedEyeAndroidTest {
 
         override fun setKeepScreenOn(keepScreenOn: Boolean) {
             keepScreenOnCalls.add(keepScreenOn)
-        }
-
-        override fun readScreenshotChunk(shotId: Long, offset: Int, maxLength: Int): ByteArray? {
-            readChunkCalls++
-            val data = bufferedShotBytes ?: return null
-            if (shotId != bufferedShotId || offset < 0) return null
-            if (offset >= data.size) return ByteArray(0)
-            val len = minOf(maxLength, maxChunkReturnBytes, data.size - offset)
-            return data.copyOfRange(offset, offset + len)
-        }
-
-        override fun clearScreenshotBuffer(shotId: Long) {
-            clearedShotIds.add(shotId)
-            if (shotId == bufferedShotId) {
-                bufferedShotBytes = null
-            }
-        }
-
-        override fun saveScreenshotDirect(shotId: Long): String? {
-            saveDirectCalls.add(shotId)
-            if (shotId != bufferedShotId || bufferedShotBytes == null) return null
-            return "/sdcard/DCIM/Screenshots/Screenshot_test.png"
         }
     }
 

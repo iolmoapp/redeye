@@ -1,17 +1,13 @@
 package com.iolmoapp.redeye
 
 import android.content.Context
-import android.os.Build
 import android.os.IBinder
 import android.os.Process
 import android.os.SystemClock
 import java.io.BufferedReader
-import java.io.ByteArrayOutputStream
-import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.system.exitProcess
 
@@ -48,9 +44,6 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
     private val watchdogLock = Any()
     private var watchdogThread: Thread? = null
     private val watchdogRunning = AtomicBoolean(false)
-    private val screenshotInFlight = AtomicBoolean(false)
-    private val nextShotId = AtomicLong(1L)
-    private val screenshotBuffer = AtomicReference<BufferedScreenshot?>(null)
 
     private val powerKeyGrabber = PowerKeyGrabber(
         isDisplayBlanked = { displayBlanked.get() },
@@ -66,17 +59,6 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
             setDisplayPower(true)
             dispatchCallback { it.onVolumeWakeRequest() }
         },
-        onLongPowerPress = {
-            Thread({
-                runCommand(4096, "input", "keyevent", "--longpress", "26")
-            }, "redeye-longpwr").apply {
-                isDaemon = true
-                start()
-            }
-        },
-        onScreenshotChord = {
-            captureAndDispatchScreenshot()
-        },
         onForwardKey = { keyCode, isDown ->
             PowerKeyGrabber.injectKeyEvent(keyCode, isDown)
         }
@@ -91,7 +73,6 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         stopWatchdogInternal()
         powerKeyGrabber.stop()
         stopVolumeKeyMonitorInternal()
-        screenshotBuffer.set(null)
         ShizukuPowerBridge.releaseAll()
         if (displayBlanked.getAndSet(false)) {
             runCatching {
@@ -118,7 +99,6 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         stopWatchdogInternal()
         powerKeyGrabber.stop()
         stopVolumeKeyMonitorInternal()
-        screenshotBuffer.set(null)
         ShizukuPowerBridge.releaseAll()
         unlinkClientLocked()
         if (displayBlanked.getAndSet(false)) {
@@ -266,32 +246,6 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         stopVolumeKeyMonitorInternal()
     }
 
-    override fun readScreenshotChunk(shotId: Long, offset: Int, maxLength: Int): ByteArray? {
-        val buffered = screenshotBuffer.get() ?: return null
-        if (buffered.id != shotId || offset < 0) return null
-        if (offset >= buffered.bytes.size) return ByteArray(0)
-        val clampedLen = maxLength.coerceIn(1, MAX_BINDER_CHUNK_BYTES)
-        val end = minOf(offset + clampedLen, buffered.bytes.size)
-        return buffered.bytes.copyOfRange(offset, end)
-    }
-
-    override fun clearScreenshotBuffer(shotId: Long) {
-        val current = screenshotBuffer.get() ?: return
-        if (current.id == shotId) {
-            screenshotBuffer.compareAndSet(current, null)
-        }
-    }
-
-    override fun saveScreenshotDirect(shotId: Long): String? {
-        val buffered = screenshotBuffer.get() ?: return null
-        if (buffered.id != shotId) return null
-        val savedPath = writeScreenshotDirectToStorage(buffered.bytes)
-        if (savedPath != null) {
-            screenshotBuffer.compareAndSet(buffered, null)
-        }
-        return savedPath
-    }
-
     private fun applyPackageExemptions(pkg: String): Boolean {
         val wl = runCommand(4096, "dumpsys", "deviceidle", "whitelist", "+$pkg")
         // Rolling temp whitelist + active/exempted standby bucket + HyperOS/MIUI AppOps exemptions.
@@ -305,6 +259,9 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         runCommand(4096, "cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow")
         runCommand(4096, "cmd", "appops", "set", pkg, "WAKE_LOCK", "allow")
         runCommand(4096, "cmd", "appops", "set", pkg, "START_FOREGROUND", "allow")
+        // Ensure persistent foreground notification stays visible on Android 13-17 / HyperOS 4.
+        runCommand(4096, "pm", "grant", pkg, "android.permission.POST_NOTIFICATIONS")
+        runCommand(4096, "cmd", "appops", "set", pkg, "POST_NOTIFICATION", "allow")
         // Best-effort Xiaomi MIUI/HyperOS custom AppOps (10008 = AutoStart, 10021 = BgStartActivity).
         runCommand(4096, "cmd", "appops", "set", pkg, "10008", "allow")
         runCommand(4096, "cmd", "appops", "set", pkg, "10021", "allow")
@@ -468,105 +425,6 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         runCatching { call(cb) }
     }
 
-    /**
-     * Captures the primary display via `/system/bin/screencap` (allowed for shell UID 2000 on
-     * Android / HyperOS without INJECT_EVENTS) and buffers the PNG for chunked Binder byte[]
-     * transfer — avoiding cross-domain SELinux fifo_file/fd denials on Android 10+.
-     */
-    private fun captureAndDispatchScreenshot() {
-        if (displayBlanked.get()) return
-        if (!screenshotInFlight.compareAndSet(false, true)) return
-
-        Thread({
-            try {
-                if (displayBlanked.get()) return@Thread
-
-                val (pngBytes, error) = captureScreenshotWithDiagnostics()
-                if (pngBytes == null) {
-                    dispatchCallback { it.onScreenshotReady(0L, 0, error ?: "screencap_failed") }
-                    return@Thread
-                }
-
-                val shotId = nextShotId.getAndIncrement()
-                screenshotBuffer.set(BufferedScreenshot(shotId, pngBytes))
-
-                val cb = synchronized(clientLock) { clientCallback }
-                if (cb == null) {
-                    saveScreenshotDirect(shotId)
-                    return@Thread
-                }
-
-                val sent = runCatching {
-                    cb.onScreenshotReady(shotId, pngBytes.size, null)
-                    true
-                }.getOrDefault(false)
-
-                if (!sent) {
-                    saveScreenshotDirect(shotId)
-                }
-            } finally {
-                screenshotInFlight.set(false)
-            }
-        }, "redeye-screencap").apply {
-            isDaemon = true
-            start()
-        }
-    }
-
-    private fun writeScreenshotDirectToStorage(pngBytes: ByteArray): String? {
-        if (!ScreenshotSaver.isValidPng(pngBytes)) return null
-        val primaryRel = ScreenshotSaver.preferredRelativePath()
-        val fallbackRel = "Pictures/Screenshots"
-        val relPaths = if (primaryRel == fallbackRel) listOf(primaryRel) else listOf(primaryRel, fallbackRel)
-        val fileName = ScreenshotSaver.buildFileName()
-
-        for (rel in relPaths) {
-            val outFile = runCatching {
-                val dir = File("/sdcard/$rel")
-                if (!dir.exists()) dir.mkdirs()
-                val file = File(dir, fileName)
-                file.writeBytes(pngBytes)
-                if (file.length() == pngBytes.size.toLong()) file else null
-            }.getOrNull() ?: continue
-
-            triggerMediaScan(outFile.absolutePath)
-            return outFile.absolutePath
-        }
-        return null
-    }
-
-    private fun triggerMediaScan(absolutePath: String) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fileScan = runCommand(
-                4096,
-                "content", "call",
-                "--uri", "content://media",
-                "--method", "scan_file",
-                "--arg", absolutePath
-            )
-            if (!fileScan.ok ||
-                fileScan.hasPermissionDenial ||
-                fileScan.output.contains("Error", ignoreCase = true) ||
-                fileScan.output.contains("Exception", ignoreCase = true)
-            ) {
-                runCommand(
-                    4096,
-                    "content", "call",
-                    "--uri", "content://media",
-                    "--method", "scan_volume",
-                    "--arg", "external_primary"
-                )
-            }
-        } else {
-            runCommand(
-                4096,
-                "am", "broadcast",
-                "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-                "-d", "file://$absolutePath"
-            )
-        }
-    }
-
     private fun unlinkClientLocked() {
         synchronized(clientLock) {
             unlinkClientInternal()
@@ -597,10 +455,6 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         }
     }
 
-    private data class BufferedScreenshot(val id: Long, val bytes: ByteArray)
-
-    private data class CaptureAttempt(val bytes: ByteArray?, val error: String?)
-
     internal data class CommandResult(val exitCode: Int, val output: String) {
         val ok: Boolean get() = exitCode == 0
         val hasPermissionDenial: Boolean
@@ -611,140 +465,12 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         private const val WATCHDOG_TICK_MS = 10_000L
         private const val WATCHDOG_REASSERT_EVERY_TICKS = 3
         private const val TEMP_WHITELIST_MS = 300_000L
-        private const val MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024
-        internal const val MAX_BINDER_CHUNK_BYTES = 256 * 1024
 
         private val PACKAGE_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 
         fun sanitizePackageName(raw: String?): String? {
             if (raw.isNullOrBlank()) return null
             return raw.takeIf { PACKAGE_REGEX.matches(it) }
-        }
-
-        fun captureScreenshotWithDiagnostics(): Pair<ByteArray?, String?> {
-            val bin = if (File("/system/bin/screencap").canExecute()) {
-                "/system/bin/screencap"
-            } else {
-                "screencap"
-            }
-            val primaryDisplayId = DisplayPowerBridge.getPrimaryPhysicalDisplayId()
-
-            val attempts = buildList<() -> CaptureAttempt> {
-                add { runScreencapStdout(bin, "-p") }
-                if (primaryDisplayId != null) {
-                    add { runScreencapStdout(bin, "-d", primaryDisplayId.toString(), "-p") }
-                }
-                add { runScreencapTempFile(bin, displayId = null) }
-                if (primaryDisplayId != null) {
-                    add { runScreencapTempFile(bin, displayId = primaryDisplayId) }
-                }
-            }
-
-            var lastError: String? = null
-            for (attempt in attempts) {
-                val result = attempt()
-                if (result.bytes != null) return result.bytes to null
-                if (!result.error.isNullOrBlank()) {
-                    lastError = result.error
-                }
-            }
-            return null to (lastError ?: "screencap_failed")
-        }
-
-        private fun runScreencapStdout(vararg args: String): CaptureAttempt {
-            return try {
-                val proc = ProcessBuilder(*args)
-                    .redirectErrorStream(false)
-                    .start()
-                val errBuf = StringBuilder()
-                // Drain stderr separately so OEM/SurfaceFlinger warnings never corrupt PNG stdout.
-                val errDrainer = Thread({
-                    runCatching {
-                        BufferedReader(InputStreamReader(proc.errorStream)).use { reader ->
-                            var line = reader.readLine()
-                            while (line != null) {
-                                if (errBuf.length < 160) {
-                                    if (errBuf.isNotEmpty()) errBuf.append(' ')
-                                    errBuf.append(line.trim())
-                                }
-                                line = reader.readLine()
-                            }
-                        }
-                    }
-                }, "redeye-screencap-err").apply {
-                    isDaemon = true
-                    start()
-                }
-                val outBuf = ByteArrayOutputStream(512 * 1024)
-                val outReader = Thread({
-                    runCatching {
-                        proc.inputStream.use { input ->
-                            val chunk = ByteArray(32 * 1024)
-                            var total = 0
-                            while (total < MAX_SCREENSHOT_BYTES) {
-                                val n = input.read(chunk)
-                                if (n <= 0) break
-                                outBuf.write(chunk, 0, n)
-                                total += n
-                            }
-                        }
-                    }
-                }, "redeye-screencap-out").apply {
-                    isDaemon = true
-                    start()
-                }
-                val finished = proc.waitFor(10, TimeUnit.SECONDS)
-                if (!finished) {
-                    proc.destroyForcibly()
-                    return CaptureAttempt(null, "timeout")
-                }
-                outReader.join(1500)
-                errDrainer.join(500)
-                val exit = proc.exitValue()
-                val errText = errBuf.toString().trim().take(80)
-                if (exit != 0) {
-                    return CaptureAttempt(null, if (errText.isNotEmpty()) "exit=$exit:$errText" else "exit=$exit")
-                }
-                val bytes = outBuf.toByteArray()
-                if (!ScreenshotSaver.isValidPng(bytes)) {
-                    return CaptureAttempt(
-                        null,
-                        if (errText.isNotEmpty()) "bad_png(${bytes.size}B):$errText" else "bad_png(${bytes.size}B)"
-                    )
-                }
-                CaptureAttempt(bytes, null)
-            } catch (e: Exception) {
-                CaptureAttempt(null, (e.message ?: e.javaClass.simpleName).take(80))
-            }
-        }
-
-        private fun runScreencapTempFile(bin: String, displayId: Long?): CaptureAttempt {
-            val tmpFile = File("/data/local/tmp/redeye_shot_${SystemClock.elapsedRealtime()}.png")
-            return try {
-                val res = if (displayId != null) {
-                    runCommand(512, bin, "-d", displayId.toString(), "-p", tmpFile.absolutePath)
-                } else {
-                    runCommand(512, bin, "-p", tmpFile.absolutePath)
-                }
-                if (!res.ok) {
-                    val msg = res.output.replace('\n', ' ').trim().take(80)
-                    return CaptureAttempt(null, if (msg.isNotEmpty()) "tmp_exit=${res.exitCode}:$msg" else "tmp_exit=${res.exitCode}")
-                }
-                if (!tmpFile.exists()) return CaptureAttempt(null, "tmp_missing")
-                val size = tmpFile.length()
-                if (size < 8 || size > MAX_SCREENSHOT_BYTES) {
-                    return CaptureAttempt(null, "tmp_size=$size")
-                }
-                val bytes = tmpFile.readBytes()
-                if (!ScreenshotSaver.isValidPng(bytes)) {
-                    return CaptureAttempt(null, "tmp_bad_png(${bytes.size}B)")
-                }
-                CaptureAttempt(bytes, null)
-            } catch (e: Exception) {
-                CaptureAttempt(null, ("tmp:" + (e.message ?: e.javaClass.simpleName)).take(80))
-            } finally {
-                runCatching { tmpFile.delete() }
-            }
         }
 
         fun runCommand(maxOutputChars: Int = 4096, vararg args: String): CommandResult {

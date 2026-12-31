@@ -9,7 +9,7 @@ Terminal=false
 Categories=Utility;System;
 Keywords=sleep;awake;caffeine;suspend;lid;pmset;
 StartupNotify=false
-Actions=toggle;keep-screen-on;
+Actions=toggle;keep-screen-on;cycle;
 
 [Desktop Action toggle]
 Name=Toggle Keep Awake
@@ -18,3 +18,7 @@ Exec=/usr/bin/redeye --toggle
 [Desktop Action keep-screen-on]
 Name=Toggle Keep Screen On
 Exec=/usr/bin/redeye --toggle-screen
+
+[Desktop Action cycle]
+Name=Cycle Mode (Off / Kernel / Screen)
+Exec=/usr/bin/redeye --cycle

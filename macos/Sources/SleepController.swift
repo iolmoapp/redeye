@@ -44,6 +44,7 @@ final class SleepController {
 
     func setKeepScreenOnEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: Self.keepScreenOnDefaultsKey)
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
     }
 
     /// Prevents macOS idle display sleep via IOKit without requiring extra sudo permissions.

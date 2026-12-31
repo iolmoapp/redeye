@@ -7,7 +7,7 @@ val appVersionName = System.getenv("REDEYE_VERSION")
     ?.trim()
     ?.removePrefix("v")
     ?.takeIf { it.isNotEmpty() }
-    ?: "1.2.3"
+    ?: "1.3.0"
 
 val appVersionCode = appVersionName
     .split(".")

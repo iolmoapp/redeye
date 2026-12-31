@@ -523,6 +523,29 @@ static void apply_keep_screen_on(bool enabled) {
     update_ui(NULL);
 }
 
+static void perform_cycle(void) {
+    if (G.is_busy) return;
+    if (!G.setup_complete) {
+        show_dashboard();
+        return;
+    }
+    G.is_awake = read_sleep_disabled();
+    if (!G.is_awake) {
+        // Step 1: Off -> Kernel Awake
+        G.keep_screen_on = false;
+        save_keep_screen_on(false);
+        perform_toggle(true);
+    } else if (!G.keep_screen_on) {
+        // Step 2: Kernel Awake -> Kernel + Screen
+        apply_keep_screen_on(true);
+    } else {
+        // Step 3: Kernel + Screen -> Off
+        G.keep_screen_on = false;
+        save_keep_screen_on(false);
+        perform_toggle(false);
+    }
+}
+
 static gboolean on_switch_state_set(GtkSwitch *sw, gboolean state, gpointer user_data) {
     (void)sw; (void)user_data;
     if (G.updating_switch) return FALSE;
@@ -841,9 +864,11 @@ static int run_status_json(void) {
     bool setup = check_setup_complete();
     bool awake = read_sleep_disabled();
     bool keep_screen_on = load_keep_screen_on();
-    printf("{\"awake\":%s,\"keepScreenOn\":%s,\"setupComplete\":%s}\n",
+    const char *mode = !awake ? "off" : (keep_screen_on ? "screen" : "kernel");
+    printf("{\"awake\":%s,\"keepScreenOn\":%s,\"mode\":\"%s\",\"setupComplete\":%s}\n",
            awake ? "true" : "false",
            keep_screen_on ? "true" : "false",
+           mode,
            setup ? "true" : "false");
     return 0;
 }
@@ -943,11 +968,13 @@ static int on_command_line(GApplication *application, GApplicationCommandLine *c
     bool check_gui = false;
     bool toggle = false;
     bool toggle_screen = false;
+    bool cycle = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--background") == 0) background = true;
         if (strcmp(argv[i], "--check-gui") == 0) check_gui = true;
         if (strcmp(argv[i], "--toggle") == 0) { toggle = true; background = true; }
         if (strcmp(argv[i], "--toggle-screen") == 0) { toggle_screen = true; background = true; }
+        if (strcmp(argv[i], "--cycle") == 0) { cycle = true; background = true; }
     }
     g_strfreev(argv);
 
@@ -966,7 +993,10 @@ static int on_command_line(GApplication *application, GApplicationCommandLine *c
         }
     }
 
-    if (toggle) {
+    if (cycle) {
+        G.setup_complete = check_setup_complete();
+        perform_cycle();
+    } else if (toggle) {
         G.setup_complete = check_setup_complete();
         G.is_awake = read_sleep_disabled();
         perform_toggle(!G.is_awake);

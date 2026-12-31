@@ -50,6 +50,7 @@ internal object PowerKeyDeviceScanner {
         "keyboard",
         "uinput",
         "virtual",
+        "redeye",
         "stylus",
         "pen"
     )

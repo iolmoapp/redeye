@@ -44,12 +44,25 @@
 
         <service
             android:name=".RedEyeService"
+            android:enabled="true"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-toggled stay-awake lock keeping CPU awake in standby and optionally blanking physical display power via Shizuku without sleeping foreground apps." />
         </service>
+
+        <receiver
+            android:name=".RedEyeRecoveryReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="com.iolmoapp.redeye.ACTION_ENSURE_SERVICE" />
+                <action android:name="com.iolmoapp.redeye.ACTION_RESTORE_NOTIFICATION" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

@@ -7,6 +7,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'Platforms to build (all, or comma-separated: macos,windows,linux,android)'
+        required: false
+        default: 'all'
 
 concurrency:
   group: redeye-${{ github.ref }}
@@ -16,8 +21,77 @@ permissions:
   contents: write
 
 jobs:
+  changes:
+    name: Detect Changed Platforms
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.filter.outputs.macos }}
+      windows: ${{ steps.filter.outputs.windows }}
+      linux: ${{ steps.filter.outputs.linux }}
+      android: ${{ steps.filter.outputs.android }}
+      prev_tag: ${{ steps.filter.outputs.prev_tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          MACOS=false; WINDOWS=false; LINUX=false; ANDROID=false
+          PREV_TAG=""
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            REQ="${{ inputs.platforms }}"
+            if [[ -z "$REQ" || "$REQ" == "all" ]]; then
+              MACOS=true; WINDOWS=true; LINUX=true; ANDROID=true
+            else
+              [[ ",$REQ," == *",macos,"* ]] && MACOS=true
+              [[ ",$REQ," == *",windows,"* ]] && WINDOWS=true
+              [[ ",$REQ," == *",linux,"* ]] && LINUX=true
+              [[ ",$REQ," == *",android,"* ]] && ANDROID=true
+            fi
+          else
+            if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+              BASE="origin/${{ github.base_ref }}"
+              CHANGED=$(git diff --name-only "$BASE...HEAD" || true)
+            else
+              PREV_TAG=$(git tag --sort=-v:refname | grep -E '^v[0-9]' | grep -v "^${GITHUB_REF_NAME}$" | head -n 1 || true)
+              if [[ -n "$PREV_TAG" ]]; then
+                CHANGED=$(git diff --name-only "$PREV_TAG" "$GITHUB_REF_NAME" || true)
+              else
+                CHANGED=""
+              fi
+            fi
+
+            echo "Previous tag: ${PREV_TAG:-<none>}"
+            echo "Changed files:"
+            echo "$CHANGED"
+
+            if [[ -z "$CHANGED" ]]; then
+              MACOS=true; WINDOWS=true; LINUX=true; ANDROID=true
+            else
+              echo "$CHANGED" | grep -qE '^(macos/|assets/)' && MACOS=true
+              echo "$CHANGED" | grep -qE '^(windows/|assets/)' && WINDOWS=true
+              echo "$CHANGED" | grep -qE '^(linux/|assets/)' && LINUX=true
+              echo "$CHANGED" | grep -qE '^(android/|assets/)' && ANDROID=true
+              # If only non-platform files changed (e.g. docs/workflow), build all on explicit tag.
+              if [[ "$MACOS" == "false" && "$WINDOWS" == "false" && "$LINUX" == "false" && "$ANDROID" == "false" ]]; then
+                MACOS=true; WINDOWS=true; LINUX=true; ANDROID=true
+              fi
+            fi
+          fi
+
+          echo "macos=$MACOS" >> "$GITHUB_OUTPUT"
+          echo "windows=$WINDOWS" >> "$GITHUB_OUTPUT"
+          echo "linux=$LINUX" >> "$GITHUB_OUTPUT"
+          echo "android=$ANDROID" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+
   build-macos:
     name: macOS (Universal arm64 + x86_64)
+    needs: [changes]
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
@@ -44,6 +118,8 @@ jobs:
 
   build-windows:
     name: Windows (${{ matrix.rid }})
+    needs: [changes]
+    if: needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -73,6 +149,8 @@ jobs:
 
   build-linux:
     name: Linux (${{ matrix.arch }})
+    needs: [changes]
+    if: needs.changes.outputs.linux == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -101,6 +179,7 @@ jobs:
           STATUS_OUT=$(/usr/bin/redeye --status)
           echo "Linux --status: $STATUS_OUT"
           echo "$STATUS_OUT" | grep -q '"awake":'
+          echo "$STATUS_OUT" | grep -q '"mode":'
           test -f /usr/share/gnome-shell/extensions/redeye@iolmoapp.com/extension.js
           test -f /usr/share/gnome-shell/extensions/redeye@iolmoapp.com/metadata.json
           test -f /usr/share/plasma/plasmoids/org.iolmoapp.redeye/metadata.json
@@ -118,6 +197,8 @@ jobs:
 
   build-android:
     name: Android (Universal APK)
+    needs: [changes]
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -148,6 +229,7 @@ jobs:
           MANIFEST=$("$BUILD_TOOLS/aapt2" dump xmltree dist/RedEye-Android.apk --file AndroidManifest.xml)
           echo "$MANIFEST" | grep -q "com.iolmoapp.redeye.RedEyeTileService"
           echo "$MANIFEST" | grep -q "com.iolmoapp.redeye.RedEyeAppWidgetProvider"
+          echo "$MANIFEST" | grep -q "com.iolmoapp.redeye.RedEyeRecoveryReceiver"
           echo "$MANIFEST" | grep -q "android.appwidget.action.APPWIDGET_UPDATE"
           ! echo "$MANIFEST" | grep -q "RedEyeScreenOffTileService"
           echo "$MANIFEST" | grep -q "android.service.quicksettings.action.QS_TILE"
@@ -163,14 +245,31 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-macos, build-windows, build-linux, build-android]
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    needs: [changes, build-macos, build-windows, build-linux, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           merge-multiple: true
+      - name: Carry forward unchanged platform assets from previous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PREV_TAG: ${{ needs.changes.outputs.prev_tag }}
+          BUILT_MACOS: ${{ needs.changes.outputs.macos }}
+          BUILT_WINDOWS: ${{ needs.changes.outputs.windows }}
+          BUILT_LINUX: ${{ needs.changes.outputs.linux }}
+          BUILT_ANDROID: ${{ needs.changes.outputs.android }}
+        run: |
+          mkdir -p release-artifacts
+          if [[ -n "$PREV_TAG" ]]; then
+            [[ "$BUILT_MACOS" != "true" ]] && gh release download "$PREV_TAG" -R "$REPO" -p 'RedEye-macOS-*' -D release-artifacts --clobber || true
+            [[ "$BUILT_WINDOWS" != "true" ]] && gh release download "$PREV_TAG" -R "$REPO" -p 'RedEye-Windows-*' -D release-artifacts --clobber || true
+            [[ "$BUILT_LINUX" != "true" ]] && gh release download "$PREV_TAG" -R "$REPO" -p 'RedEye-Linux-*' -D release-artifacts --clobber || true
+            [[ "$BUILT_ANDROID" != "true" ]] && gh release download "$PREV_TAG" -R "$REPO" -p 'RedEye-Android.apk' -D release-artifacts --clobber || true
+          fi
       - name: Generate SHA256 checksums
         working-directory: release-artifacts
         run: |
@@ -188,20 +287,20 @@ jobs:
 
           Keep your Mac, Windows PC, Linux laptop, or Android device awake from a single click in your top bar, pull-down Quick Settings, or minimal toggle dashboard.
 
-          ### What's New in v1.2.3
-          - **Android — Fix `Power + Volume Down` Screenshots Across SELinux / HyperOS 4:**
-            - Replaced cross-domain `ParcelFileDescriptor` pipe transfer (blocked by Android 10–16 SELinux `shell:fifo_file` / `shell:fd` rules between Shizuku UID 2000 and `untrusted_app`) with chunked 256 KB Binder `byte[]` transfer (`readScreenshotChunk` / `clearScreenshotBuffer`).
-            - Added multi-mode `/system/bin/screencap` capture fallback (stdout `-p`, explicit `-d <primaryDisplayId> -p`, and `/data/local/tmp` temp-file capture) plus direct `/sdcard/` shell fallback (`saveScreenshotDirect` + `MediaProvider` scan) if `MediaStore` (`VOLUME_EXTERNAL_PRIMARY`) is unavailable.
-            - Filtered `getevent` chord input to volume keys only and hardened screenshot chord detection (`volDown && !volUp`) so touchscreen/sensor `EV_KEY` events cannot suppress `Power + Volume Down` screenshots.
-            - Added a brief error diagnostic toast if capture or save ever fails so failures are never silent.
-          - **Included from v1.2.1–v1.2.2:** Passive read-only auxiliary evdev chord detection (`pmic_resin`, `gpio-keys`), `DCIM/Screenshots` routing on Xiaomi/Redmi/POCO (`Pictures/Screenshots` elsewhere), and silent preview notification with View & Share actions.
-
-          ### Included from v1.2
-          - **Native Switch Widgets & Control Center Toggles (All Platforms):**
-            - **macOS:** Embedded `RedEyeControls.appex` Control Center & Menu Bar toggle (macOS 26+) and interactive Desktop/Notification Center switch widget (macOS 14+).
-            - **Android:** Resizable Home Screen Switch Widget (`RedEyeAppWidgetProvider`) + one-time auto-prompt for Quick Settings switch on first launch (Android 13+).
-            - **Linux:** GNOME Shell 45–49 Quick Settings toggle (`redeye@iolmoapp.com`), KDE Plasma 6 widget (`org.iolmoapp.redeye`), and XDG desktop quick actions.
-            - **Windows:** Taskbar JumpList Quick Switches, Taskbar Thumbnail toggle button, and optional draggable Desktop Switch Widget.
+          ### What's New in v1.3
+          - **3-Step Quick Toggle Everywhere (`Off → Kernel Awake → Kernel + Screen → Off`):**
+            - **macOS:** Control Center toggle (`RedEyeControls.appex` on macOS 26+), Desktop/Notification Center switch widget (macOS 14+), and Menu Bar click all cycle all 3 modes with distinct icons (`cup.and.saucer` → `cup.and.saucer.fill` → `sun.max.fill`) and live `IOPMAssertion` sync.
+            - **Android:** Quick Settings Tile (`RedEyeTileService`) and Home Screen Widget (`RedEyeAppWidgetProvider`) cycle all 3 modes (`Sleep Enabled` → `Kernel Awake` → `Kernel + Screen`) with 3-state icons and 3-position switch thumb.
+            - **Linux:** GNOME Shell Quick Settings toggle, KDE Plasma 6 widget, and `redeye --cycle` CLI cycle all 3 modes (`off` → `kernel` → `screen`).
+            - **Windows:** Desktop Switch Widget (`MiniWidgetWindow` 3-position thumb), Tray click, and Taskbar JumpList (`--cycle`) cycle all 3 modes.
+          - **Android — True Kernel `/dev/uinput` Power-Button Passthrough:**
+            - Replaced custom `screencap` capture with a persistent kernel `/system/bin/uinput` virtual `KEY_POWER` passthrough device (`redeye_pwr_passthrough`).
+            - Only a **standalone short Power click** (while screen is on) triggers Screen-Off Awake.
+            - **Power + Volume Down** (and any other multi-button combo) forwards real kernel `KEY_POWER` directly to Android/HyperOS for the **native screenshot animation, sound, and preview**.
+            - **Long-pressing Power** (held past 260 ms) forwards real kernel `KEY_POWER` with a guaranteed >=600 ms OS hold so Tasker / Button Mapper / Power menu fire natively without ever sleeping the phone.
+          - **Android — Unkillable Persistent Service & Notification (HyperOS 4 Hardening):**
+            - Adopted Paseolly's persistent foreground service structure: `android:stopWithTask="false"`, `FOREGROUND_SERVICE_IMMEDIATE`, `FLAG_NO_CLEAR`, `setDeleteIntent` instant dismiss recovery, 25s notification + wake-lock watchdog, `onTaskRemoved` + `AlarmManager` recovery (`RedEyeRecoveryReceiver`), persisted `awakeDesired` state, and automatic `POST_NOTIFICATIONS` grant via Shizuku so RedEye never randomly turns off while the screen is blanked.
+          - **CI Optimization:** Release workflows now detect changed platform directories and only rebuild platforms touched since the previous tag, carrying forward unchanged assets.
 
           ### Downloads
           - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)
@@ -210,12 +309,6 @@ jobs:
           - **Linux Debian / Ubuntu (x86_64 / ARM64):** `RedEye-Linux-x86_64.deb` / `RedEye-Linux-arm64.deb`
           - **Linux Portable (Fedora / Arch / other systemd):** `RedEye-Linux-x86_64.tar.gz` / `RedEye-Linux-arm64.tar.gz`
           - **Android 7.0+ (Universal):** `RedEye-Android.apk`
-
-          ### Platform Notes
-          - **macOS:** Builds are ad-hoc signed; on first launch use right-click → **Open** (or `xattr -dr com.apple.quarantine /Applications/RedEye.app`), then click **Enable Sleep Control** once. On macOS 26 Tahoe, open **Control Center → Edit Controls** and search **RedEye** to add the toggle to Control Center or the Menu Bar (and **Edit Widgets** on macOS 14+ for the Desktop/Notification Center switch widget).
-          - **Windows:** Unsigned `.exe` may show a SmartScreen warning (click **More info → Run anyway**). Right-click the tray icon for **Show Desktop Switch Widget**, or right-click RedEye on the Taskbar for **Quick Switches**.
-          - **Linux:** Enable the bundled GNOME Quick Settings toggle with `gnome-extensions enable redeye@iolmoapp.com` (GNOME 45–49), or on KDE Plasma 6 right-click your Panel/Desktop → **Add Widgets** → **RedEye**.
-          - **Android:** Sideload `RedEye-Android.apk`, grant **Shizuku** ADB access when prompted, accept the 1-tap **Quick Settings Switch** prompt (Android 13+), or tap **Add Home Screen Widget** for a Home Screen switch.
           EOF
           )
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then

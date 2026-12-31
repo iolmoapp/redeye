@@ -6,13 +6,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private static let showDashboardNotification = Notification.Name("com.iolmoapp.redeye.showDashboard")
     private static let controlSetOnNotification = Notification.Name("com.iolmoapp.redeye.control.setOn")
     private static let controlSetOffNotification = Notification.Name("com.iolmoapp.redeye.control.setOff")
+    private static let controlSetKernelNotification = Notification.Name("com.iolmoapp.redeye.control.setKernel")
+    private static let controlSetScreenNotification = Notification.Name("com.iolmoapp.redeye.control.setScreen")
     private static let controlToggleNotification = Notification.Name("com.iolmoapp.redeye.control.toggle")
     private static let controlKind = "com.iolmoapp.redeye.control.awake"
     private static let widgetKind = "com.iolmoapp.redeye.widget.awake"
 
+    private enum SleepMode {
+        case off
+        case kernel
+        case screen
+
+        var isAwake: Bool { self != .off }
+        var keepScreenOn: Bool { self == .screen }
+    }
+
     private enum PendingControlAction {
-        case set(Bool)
-        case toggle
+        case setMode(SleepMode)
+        case setAwake(Bool)
+        case cycle
     }
 
     private var statusItem: NSStatusItem!
@@ -23,6 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var suppressInitialDashboard = false
     private var didFinishLaunching = false
     private var pendingControlAction: PendingControlAction?
+
+    private var currentMode: SleepMode {
+        if !state.isSleepDisabled { return .off }
+        return state.keepScreenOn ? .screen : .kernel
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Single-instance guard: notify existing instance to show its dashboard and exit
@@ -97,6 +114,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         )
         dnc.addObserver(
             self,
+            selector: #selector(handleControlSetKernel),
+            name: Self.controlSetKernelNotification,
+            object: nil
+        )
+        dnc.addObserver(
+            self,
+            selector: #selector(handleControlSetScreen),
+            name: Self.controlSetScreenNotification,
+            object: nil
+        )
+        dnc.addObserver(
+            self,
             selector: #selector(handleControlToggle),
             name: Self.controlToggleNotification,
             object: nil
@@ -123,16 +152,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let host = (url.host ?? "").lowercased()
             let action: PendingControlAction?
             if host == "set" {
-                let awakeVal = queryItems.first(where: { $0.name == "awake" })?.value
-                if awakeVal == "1" || awakeVal?.lowercased() == "true" {
-                    action = .set(true)
-                } else if awakeVal == "0" || awakeVal?.lowercased() == "false" {
-                    action = .set(false)
+                let modeVal = queryItems.first(where: { $0.name == "mode" })?.value?.lowercased()
+                let awakeVal = queryItems.first(where: { $0.name == "awake" })?.value?.lowercased()
+                if modeVal == "off" {
+                    action = .setMode(.off)
+                } else if modeVal == "kernel" {
+                    action = .setMode(.kernel)
+                } else if modeVal == "screen" {
+                    action = .setMode(.screen)
+                } else if awakeVal == "1" || awakeVal == "true" {
+                    action = .setAwake(true)
+                } else if awakeVal == "0" || awakeVal == "false" {
+                    action = .setAwake(false)
                 } else {
                     action = nil
                 }
-            } else if host == "toggle" {
-                action = .toggle
+            } else if host == "cycle" || host == "toggle" {
+                action = .cycle
             } else {
                 action = nil
             }
@@ -198,7 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if !state.isSetupComplete {
             openDashboard()
         } else {
-            toggleSleep()
+            cycleMode()
         }
     }
 
@@ -207,20 +243,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     @objc private func handleControlSetOff() {
-        applySleepTarget(false)
+        applyMode(.off)
+    }
+
+    @objc private func handleControlSetKernel() {
+        applyMode(.kernel)
+    }
+
+    @objc private func handleControlSetScreen() {
+        applyMode(.screen)
     }
 
     @objc private func handleControlToggle() {
-        toggleSleep()
+        cycleMode()
     }
 
     private func executeControlAction(_ action: PendingControlAction) {
         switch action {
-        case .set(let target):
-            applySleepTarget(target)
-        case .toggle:
-            toggleSleep()
+        case .setMode(let mode):
+            applyMode(mode)
+        case .setAwake(let awake):
+            applySleepTarget(awake)
+        case .cycle:
+            cycleMode()
         }
+    }
+
+    @objc private func cycleMode() {
+        let next: SleepMode
+        switch currentMode {
+        case .off: next = .kernel
+        case .kernel: next = .screen
+        case .screen: next = .off
+        }
+        applyMode(next)
+    }
+
+    private func applyMode(_ mode: SleepMode) {
+        guard !state.isBusy else { return }
+        if !state.isSetupComplete {
+            openDashboard()
+            return
+        }
+
+        controller.setKeepScreenOnEnabled(mode.keepScreenOn)
+        state.keepScreenOn = mode.keepScreenOn
+
+        if state.isSleepDisabled == mode.isAwake {
+            syncDisplayAssertion()
+            updateStatusIcon()
+            reloadSystemWidgets()
+            return
+        }
+
+        applySleepTarget(mode.isAwake)
     }
 
     @objc private func toggleSleep() {
@@ -270,6 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         state.keepScreenOn = enabled
         syncDisplayAssertion()
         updateStatusIcon()
+        reloadSystemWidgets()
     }
 
     private func syncDisplayAssertion() {
@@ -333,9 +410,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func updateStatusIcon() {
         guard let button = statusItem.button else { return }
-        let active = state.isSetupComplete && state.isSleepDisabled
-        let symbolName = active ? "cup.and.saucer.fill" : "cup.and.saucer"
-        let description = active ? "RedEye: Staying Awake" : "RedEye: Sleep Enabled"
+        let mode: SleepMode = state.isSetupComplete ? currentMode : .off
+        let symbolName: String
+        let description: String
+        switch mode {
+        case .off:
+            symbolName = "cup.and.saucer"
+            description = "RedEye: Sleep Enabled"
+        case .kernel:
+            symbolName = "cup.and.saucer.fill"
+            description = "RedEye: Kernel Awake"
+        case .screen:
+            symbolName = "sun.max.fill"
+            description = "RedEye: Kernel + Screen Awake"
+        }
 
         if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: description) {
             let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
@@ -345,18 +433,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             button.title = ""
         } else {
             button.image = nil
-            button.title = active ? "ON" : "ZZ"
+            button.title = mode == .off ? "ZZ" : (mode == .screen ? "SC" : "ON")
         }
 
-        button.appearsDisabled = !active
+        button.appearsDisabled = !mode.isAwake
         if !state.isSetupComplete {
             button.toolTip = "RedEye — Click to finish one-time setup"
-        } else if active && state.keepScreenOn {
-            button.toolTip = "RedEye: Staying Awake · Screen On — Click to allow sleep"
-        } else if active {
-            button.toolTip = "RedEye: Staying Awake (disablesleep = 1) — Click to allow sleep"
         } else {
-            button.toolTip = "RedEye: Sleep Enabled (disablesleep = 0) — Click to stay awake"
+            switch mode {
+            case .off:
+                button.toolTip = "RedEye: Sleep Enabled — Click for Kernel Awake"
+            case .kernel:
+                button.toolTip = "RedEye: Kernel Awake — Click for Kernel + Screen"
+            case .screen:
+                button.toolTip = "RedEye: Kernel + Screen Awake — Click to allow sleep"
+            }
         }
     }
 
@@ -367,10 +458,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let statusTitle: String
         if !state.isSetupComplete {
             statusTitle = "RedEye · Setup Required"
-        } else if state.isSleepDisabled {
-            statusTitle = state.keepScreenOn ? "RedEye · Staying Awake (Screen On)" : "RedEye · Staying Awake"
         } else {
-            statusTitle = "RedEye · Sleep Enabled"
+            switch currentMode {
+            case .off: statusTitle = "RedEye · Sleep Enabled"
+            case .kernel: statusTitle = "RedEye · Kernel Awake"
+            case .screen: statusTitle = "RedEye · Kernel + Screen"
+            }
         }
         let statusEntry = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
         statusEntry.isEnabled = false
@@ -383,18 +476,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         menu.addItem(dashItem)
 
         if state.isSetupComplete {
-            let toggleTitle = state.isSleepDisabled ? "Allow Sleep" : "Keep Awake"
-            let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleSleep), keyEquivalent: "")
-            toggleItem.target = self
-            menu.addItem(toggleItem)
+            menu.addItem(.separator())
+
+            let offItem = NSMenuItem(title: "Off (Allow Sleep)", action: #selector(handleControlSetOff), keyEquivalent: "")
+            offItem.target = self
+            offItem.state = currentMode == .off ? .on : .off
+            menu.addItem(offItem)
+
+            let kernelItem = NSMenuItem(title: "Kernel Awake", action: #selector(handleControlSetKernel), keyEquivalent: "")
+            kernelItem.target = self
+            kernelItem.state = currentMode == .kernel ? .on : .off
+            menu.addItem(kernelItem)
+
+            let screenItem = NSMenuItem(title: "Kernel + Screen Awake", action: #selector(handleControlSetScreen), keyEquivalent: "")
+            screenItem.target = self
+            screenItem.state = currentMode == .screen ? .on : .off
+            menu.addItem(screenItem)
         }
 
         menu.addItem(.separator())
-
-        let keepScreenItem = NSMenuItem(title: "Keep Screen On", action: #selector(toggleKeepScreenOnMenu(_:)), keyEquivalent: "")
-        keepScreenItem.target = self
-        keepScreenItem.state = state.keepScreenOn ? .on : .off
-        menu.addItem(keepScreenItem)
 
         let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
         loginItem.target = self
@@ -409,10 +509,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
-    }
-
-    @objc private func toggleKeepScreenOnMenu(_ sender: NSMenuItem) {
-        setKeepScreenOn(!state.keepScreenOn)
     }
 
     @objc private func toggleLaunchAtLogin(_ sender: NSMenuItem) {

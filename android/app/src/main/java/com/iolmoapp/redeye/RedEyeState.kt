@@ -13,6 +13,7 @@ object RedEyeState {
     private const val KEY_TILE_ADDED = "tile_added"
     private const val KEY_TILE_AUTO_PROMPTED = "tile_auto_prompted"
     private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
+    private const val KEY_AWAKE_DESIRED = "awake_desired"
 
     private val awakeFlag = AtomicBoolean(false)
     private val shizukuDozeDisabledFlag = AtomicBoolean(false)
@@ -146,6 +147,19 @@ object RedEyeState {
 
     fun removeKeepScreenOnListener(listener: (Boolean) -> Unit) {
         keepScreenOnListeners.remove(listener)
+    }
+
+    fun isAwakeDesired(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AWAKE_DESIRED, false)
+
+    fun setAwakeDesired(context: Context, desired: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AWAKE_DESIRED, desired)
+            .apply()
     }
 
     fun isTileAdded(context: Context): Boolean =

@@ -4,8 +4,11 @@
     <string name="status_awake">Staying Awake</string>
     <string name="status_awake_screen_on">Staying Awake · Screen On</string>
     <string name="status_sleep">Sleep Enabled</string>
+    <string name="mode_kernel_awake">Kernel Awake</string>
+    <string name="mode_kernel_screen_awake">Kernel + Screen</string>
     <string name="a11y_enable_awake">Enable kernel stay awake</string>
     <string name="a11y_disable_awake">Disable kernel stay awake</string>
+    <string name="a11y_cycle_mode">Cycle RedEye mode: Off, Kernel Awake, Kernel and Screen</string>
     <string name="keep_screen_on_title">Keep Screen On</string>
     <string name="keep_screen_on_subtitle">Prevent screen timeout while RedEye is on</string>
     <string name="a11y_enable_keep_screen_on">Keep screen always on when RedEye is enabled</string>
@@ -47,10 +50,4 @@
     <string name="notification_screen_off">Screen Off</string>
     <string name="notification_wake_screen">Wake Screen</string>
     <string name="notification_turn_off">Turn Off</string>
-    <string name="screenshot_channel_name">Screenshots</string>
-    <string name="screenshot_saved_title">Screenshot saved</string>
-    <string name="screenshot_saved_text">Tap to view in Gallery</string>
-    <string name="screenshot_share_action">Share</string>
-    <string name="screenshot_saved_toast">Screenshot saved</string>
-    <string name="screenshot_failed_toast">Screenshot failed: %1$s</string>
 </resources>

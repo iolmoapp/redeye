@@ -18,40 +18,46 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal data class PowerChordDecision(
     val triggerPowerWake: Boolean = false,
     val triggerVolumeWake: Boolean = false,
-    val triggerScreenshotChord: Boolean = false,
-    val scheduleLongPress: Boolean = false,
-    val cancelLongPress: Boolean = false,
+    val scheduleHoldPassthroughSeq: Long? = null,
+    val cancelHoldPassthrough: Boolean = false,
     val scheduleShortBlankSeq: Long? = null,
     val cancelPendingBlank: Boolean = false,
-    val suppressGrabbedKeyForward: Boolean = false
+    val emitOsPowerDown: Boolean = false,
+    val emitOsPowerUp: Boolean = false,
+    val scheduleOsPowerUpDelayMs: Long? = null,
+    val scheduleOsPowerUpSeq: Long? = null,
+    val cancelDelayedOsPowerUp: Boolean = false,
+    val emitOsPowerPulse: Boolean = false
 )
 
 /**
- * Pure, deterministic state machine governing Power-button Screen-Off Awake vs. multi-button
- * hardware chords (e.g. Power + Volume Down screenshot, Power + Volume Up, Power + Action/Camera).
- *
- * Only a standalone short Power press — with no other physical button held, pressed during Power,
- * released right before Power, or pressed right after Power release — blanks the screen.
+ * Deterministic state machine that remaps ONLY a standalone short Power press (when the display is
+ * on) into Screen-Off Awake, while transparently forwarding every multi-button chord (e.g. native
+ * Power + Volume Down screenshot, Power + Volume Up) and every Power long press (e.g. Tasker /
+ * Button Mapper / Power menu) directly to Android via kernel `/dev/uinput`.
  */
 internal class PowerKeyChordStateMachine(
     private val toggleCooldownMs: Long = TOGGLE_COOLDOWN_MS,
+    private val holdPassthroughMs: Long = HOLD_PASSTHROUGH_MS,
+    private val minOsLongPressHoldMs: Long = MIN_OS_LONG_PRESS_HOLD_MS,
     private val prePressChordGraceMs: Long = PRE_PRESS_CHORD_GRACE_MS,
     private val postReleaseChordGraceMs: Long = POST_RELEASE_CHORD_GRACE_MS,
-    private val screenshotCooldownMs: Long = SCREENSHOT_COOLDOWN_MS,
     private val staleKeyTimeoutMs: Long = STALE_KEY_TIMEOUT_MS
 ) {
     private val lock = Any()
     private var powerDown = false
-    private var powerDownAtMs = Long.MIN_VALUE / 4
     private var powerUpAtMs = Long.MIN_VALUE / 4
     private var wokeOnPowerDown = false
-    private var longPressTriggered = false
     private var powerChorded = false
-    private var screenshotTriggeredForChord = false
+    private var powerForwardedToOs = false
+    private var forwardedAsLongPress = false
+    private var forwardedDownAtMs = Long.MIN_VALUE / 4
+    private var osPowerKeyCurrentlyDown = false
+    private var holdPassthroughSeq = 0L
+    private var delayedOsUpSeq = 0L
     private var pendingBlankActive = false
     private var pendingBlankSeq = 0L
     private var lastToggleAtMs = Long.MIN_VALUE / 4
-    private var lastScreenshotAtMs = Long.MIN_VALUE / 4
     private var lastOtherKeyUpAtMs = Long.MIN_VALUE / 4
 
     // Track evdev-polled keys and getevent-fallback keys separately so duplicate streams never clobber each other.
@@ -69,13 +75,20 @@ internal class PowerKeyChordStateMachine(
             if (isDown) {
                 if (powerDown) return PowerChordDecision()
                 powerDown = true
-                powerDownAtMs = nowMs
-                longPressTriggered = false
                 wokeOnPowerDown = false
-                screenshotTriggeredForChord = false
+                powerChorded = false
+                powerForwardedToOs = false
+                forwardedAsLongPress = false
 
                 val hadPendingBlank = pendingBlankActive
                 pendingBlankActive = false
+
+                // If a previous long-press release tail is still finishing, flush UP before a new press.
+                val flushStaleUp = osPowerKeyCurrentlyDown
+                if (flushStaleUp) {
+                    osPowerKeyCurrentlyDown = false
+                    delayedOsUpSeq += 1L
+                }
 
                 if (isDisplayBlanked) {
                     var wake = false
@@ -86,48 +99,86 @@ internal class PowerKeyChordStateMachine(
                     }
                     val otherDown = hasOtherKeyDownLocked()
                     powerChorded = otherDown
+                    val holdSeq = if (!otherDown) {
+                        holdPassthroughSeq += 1L
+                        holdPassthroughSeq
+                    } else {
+                        null
+                    }
                     return PowerChordDecision(
                         triggerPowerWake = wake,
-                        scheduleLongPress = !otherDown,
-                        cancelLongPress = true,
-                        cancelPendingBlank = hadPendingBlank
+                        scheduleHoldPassthroughSeq = holdSeq,
+                        cancelHoldPassthrough = true,
+                        cancelPendingBlank = hadPendingBlank,
+                        emitOsPowerUp = flushStaleUp,
+                        cancelDelayedOsPowerUp = flushStaleUp
                     )
                 }
 
                 val otherDown = hasOtherKeyDownLocked()
-                val recentOtherRelease = (nowMs - lastOtherKeyUpAtMs) <= prePressChordGraceMs
-                if (otherDown || recentOtherRelease) {
+                if (otherDown) {
+                    // Another hardware button is already held: forward KEY_POWER immediately for native combos.
                     powerChorded = true
-                    var triggerScreenshot = false
-                    if (otherDown &&
-                        isVolumeDownScreenshotActiveLocked() &&
-                        (nowMs - lastScreenshotAtMs) >= screenshotCooldownMs
-                    ) {
-                        screenshotTriggeredForChord = true
-                        lastScreenshotAtMs = nowMs
-                        triggerScreenshot = true
-                    }
+                    powerForwardedToOs = true
+                    forwardedAsLongPress = false
+                    forwardedDownAtMs = nowMs
+                    osPowerKeyCurrentlyDown = true
                     return PowerChordDecision(
-                        triggerScreenshotChord = triggerScreenshot,
-                        cancelLongPress = true,
-                        cancelPendingBlank = hadPendingBlank
+                        cancelHoldPassthrough = true,
+                        cancelPendingBlank = hadPendingBlank,
+                        emitOsPowerUp = flushStaleUp,
+                        cancelDelayedOsPowerUp = flushStaleUp,
+                        emitOsPowerDown = true
                     )
                 }
 
-                powerChorded = false
+                // Suppress blanking if another key just released, while still allowing long-press passthrough.
+                val recentOtherRelease = (nowMs - lastOtherKeyUpAtMs) <= prePressChordGraceMs
+                if (recentOtherRelease) {
+                    powerChorded = true
+                }
+                holdPassthroughSeq += 1L
                 return PowerChordDecision(
-                    scheduleLongPress = true,
-                    cancelLongPress = true,
-                    cancelPendingBlank = hadPendingBlank
+                    scheduleHoldPassthroughSeq = holdPassthroughSeq,
+                    cancelHoldPassthrough = true,
+                    cancelPendingBlank = hadPendingBlank,
+                    emitOsPowerUp = flushStaleUp,
+                    cancelDelayedOsPowerUp = flushStaleUp
                 )
             } else {
                 if (!powerDown) return PowerChordDecision()
                 powerDown = false
                 powerUpAtMs = nowMs
+                holdPassthroughSeq += 1L
+
+                if (powerForwardedToOs) {
+                    val wasLongPress = forwardedAsLongPress
+                    val heldInOs = nowMs - forwardedDownAtMs
+                    powerForwardedToOs = false
+                    forwardedAsLongPress = false
+                    powerChorded = false
+                    wokeOnPowerDown = false
+
+                    // Ensure OS sees at least Android's long-press threshold so an early release never sleeps the phone.
+                    if (wasLongPress && heldInOs < minOsLongPressHoldMs) {
+                        val remainingMs = minOsLongPressHoldMs - heldInOs
+                        delayedOsUpSeq += 1L
+                        return PowerChordDecision(
+                            cancelHoldPassthrough = true,
+                            scheduleOsPowerUpDelayMs = remainingMs,
+                            scheduleOsPowerUpSeq = delayedOsUpSeq
+                        )
+                    }
+
+                    osPowerKeyCurrentlyDown = false
+                    return PowerChordDecision(
+                        cancelHoldPassthrough = true,
+                        emitOsPowerUp = true
+                    )
+                }
 
                 val otherDown = hasOtherKeyDownLocked()
                 val shouldScheduleBlank = !wokeOnPowerDown &&
-                    !longPressTriggered &&
                     !powerChorded &&
                     !isDisplayBlanked &&
                     !otherDown &&
@@ -143,12 +194,10 @@ internal class PowerKeyChordStateMachine(
                 }
 
                 wokeOnPowerDown = false
-                longPressTriggered = false
                 powerChorded = false
-                screenshotTriggeredForChord = false
 
                 return PowerChordDecision(
-                    cancelLongPress = true,
+                    cancelHoldPassthrough = true,
                     scheduleShortBlankSeq = seq
                 )
             }
@@ -180,38 +229,30 @@ internal class PowerKeyChordStateMachine(
 
             if (powerDown) {
                 powerChorded = true
-                var triggerScreenshot = false
-                if (!screenshotTriggeredForChord &&
-                    code == PowerKeyDeviceScanner.KEY_VOLUMEDOWN &&
-                    isVolumeDownScreenshotActiveLocked() &&
-                    (nowMs - lastScreenshotAtMs) >= screenshotCooldownMs
-                ) {
-                    screenshotTriggeredForChord = true
-                    lastScreenshotAtMs = nowMs
-                    triggerScreenshot = true
+                if (!powerForwardedToOs) {
+                    // Power was held locally waiting to see if it's a short tap; another button arrived -> pass Power to OS now.
+                    holdPassthroughSeq += 1L
+                    powerForwardedToOs = true
+                    forwardedAsLongPress = false
+                    forwardedDownAtMs = nowMs
+                    osPowerKeyCurrentlyDown = true
+                    return PowerChordDecision(
+                        cancelHoldPassthrough = true,
+                        emitOsPowerDown = true
+                    )
                 }
-                return PowerChordDecision(
-                    triggerScreenshotChord = triggerScreenshot,
-                    cancelLongPress = true,
-                    suppressGrabbedKeyForward = triggerScreenshot
-                )
+                if (forwardedAsLongPress && (nowMs - forwardedDownAtMs) <= COMBO_WINDOW_MS) {
+                    forwardedAsLongPress = false
+                }
+                return PowerChordDecision()
             }
 
             if (pendingBlankActive) {
                 pendingBlankActive = false
-                var triggerScreenshot = false
-                if (code == PowerKeyDeviceScanner.KEY_VOLUMEDOWN &&
-                    isVolumeDownScreenshotActiveLocked() &&
-                    (nowMs - powerUpAtMs) <= postReleaseChordGraceMs &&
-                    (nowMs - lastScreenshotAtMs) >= screenshotCooldownMs
-                ) {
-                    lastScreenshotAtMs = nowMs
-                    triggerScreenshot = true
-                }
+                val withinGrace = (nowMs - powerUpAtMs) <= postReleaseChordGraceMs
                 return PowerChordDecision(
-                    triggerScreenshotChord = triggerScreenshot,
                     cancelPendingBlank = true,
-                    suppressGrabbedKeyForward = triggerScreenshot
+                    emitOsPowerPulse = withinGrace
                 )
             }
 
@@ -225,12 +266,25 @@ internal class PowerKeyChordStateMachine(
         }
     }
 
+    fun onHoldPassthroughTimerFired(seq: Long, nowMs: Long): PowerChordDecision =
+        synchronized(lock) {
+            pruneStaleKeysLocked(nowMs)
+            if (seq != holdPassthroughSeq || !powerDown || powerForwardedToOs) {
+                return PowerChordDecision()
+            }
+            powerForwardedToOs = true
+            forwardedAsLongPress = true
+            forwardedDownAtMs = nowMs
+            osPowerKeyCurrentlyDown = true
+            return PowerChordDecision(emitOsPowerDown = true)
+        }
+
     fun onShortBlankTimerFired(seq: Long, nowMs: Long, isDisplayBlanked: Boolean): Boolean =
         synchronized(lock) {
             pruneStaleKeysLocked(nowMs)
             if (!pendingBlankActive || seq != pendingBlankSeq) return false
             pendingBlankActive = false
-            if (powerDown || powerChorded || isDisplayBlanked || hasOtherKeyDownLocked()) {
+            if (powerDown || powerChorded || powerForwardedToOs || isDisplayBlanked || hasOtherKeyDownLocked()) {
                 return false
             }
             if (nowMs - lastToggleAtMs < toggleCooldownMs) return false
@@ -238,20 +292,23 @@ internal class PowerKeyChordStateMachine(
             return true
         }
 
-    fun onLongPressTimerFired(nowMs: Long): Boolean = synchronized(lock) {
-        pruneStaleKeysLocked(nowMs)
-        if (!powerDown || powerChorded || hasOtherKeyDownLocked()) return false
-        longPressTriggered = true
+    fun onDelayedOsPowerUpTimerFired(seq: Long): Boolean = synchronized(lock) {
+        if (seq != delayedOsUpSeq || !osPowerKeyCurrentlyDown) return false
+        osPowerKeyCurrentlyDown = false
         return true
     }
 
     fun reset() = synchronized(lock) {
         powerDown = false
         wokeOnPowerDown = false
-        longPressTriggered = false
         powerChorded = false
-        screenshotTriggeredForChord = false
+        powerForwardedToOs = false
+        forwardedAsLongPress = false
+        osPowerKeyCurrentlyDown = false
+        holdPassthroughSeq += 1L
+        delayedOsUpSeq += 1L
         pendingBlankActive = false
+        pendingBlankSeq += 1L
         pollOtherKeysDown.clear()
         externalOtherKeysDown.clear()
     }
@@ -264,31 +321,22 @@ internal class PowerKeyChordStateMachine(
     private fun hasOtherKeyDownLocked(): Boolean =
         pollOtherKeysDown.isNotEmpty() || externalOtherKeysDown.isNotEmpty()
 
-    private fun isVolumeDownScreenshotActiveLocked(): Boolean {
-        val volDown = pollOtherKeysDown.containsKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN) ||
-            externalOtherKeysDown.containsKey(PowerKeyDeviceScanner.KEY_VOLUMEDOWN)
-        val volUp = pollOtherKeysDown.containsKey(PowerKeyDeviceScanner.KEY_VOLUMEUP) ||
-            externalOtherKeysDown.containsKey(PowerKeyDeviceScanner.KEY_VOLUMEUP)
-        return volDown && !volUp
-    }
-
     companion object {
-        const val LONG_PRESS_MS = 650L
+        const val HOLD_PASSTHROUGH_MS = 260L
+        const val MIN_OS_LONG_PRESS_HOLD_MS = 600L
+        const val COMBO_WINDOW_MS = 140L
         const val TOGGLE_COOLDOWN_MS = 350L
         const val PRE_PRESS_CHORD_GRACE_MS = 80L
-        const val POST_RELEASE_CHORD_GRACE_MS = 120L
-        const val SCREENSHOT_COOLDOWN_MS = 450L
+        const val POST_RELEASE_CHORD_GRACE_MS = 100L
+        const val PULSE_DURATION_MS = 40L
         const val STALE_KEY_TIMEOUT_MS = 10_000L
     }
 }
 
 /**
  * Grabs dedicated hardware Power-key evdev node(s) via Linux `EVIOCGRAB` inside Shizuku (UID 2000)
- * so Android / HyperOS PhoneWindowManager does not put the phone to sleep on short Power clicks.
- *
- * Also passively observes auxiliary hardware button evdev nodes (without `EVIOCGRAB`) so pressing
- * Power together with Volume Down (screenshot) or any other physical button suppresses Screen-Off
- * Awake and forwards the screenshot chord cleanly.
+ * so Android / HyperOS PhoneWindowManager does not put the phone to sleep on standalone short Power
+ * clicks, while transparently forwarding Power chords and long presses via kernel `/dev/uinput`.
  *
  * Kernel safety guarantee: `EVIOCGRAB` is bound strictly to the open file descriptor; Linux
  * `evdev_release()` automatically releases the grab the instant `fd` closes or the process dies.
@@ -298,8 +346,6 @@ internal class PowerKeyGrabber(
     private val onShortPowerBlank: () -> Unit,
     private val onPowerWake: () -> Unit,
     private val onVolumeWake: () -> Unit,
-    private val onLongPowerPress: () -> Unit,
-    private val onScreenshotChord: () -> Unit,
     private val onForwardKey: (androidKeyCode: Int, isDown: Boolean) -> Unit
 ) {
     private val lock = Any()
@@ -311,9 +357,11 @@ internal class PowerKeyGrabber(
     private var observedFds: MutableList<FileDescriptor> = mutableListOf()
 
     private val chordState = PowerKeyChordStateMachine()
+    private val uinputEmitter = UinputPowerEmitter(onForwardKey)
     private val timerLock = Any()
-    private var longPressTask: ScheduledFuture<*>? = null
+    private var holdPassthroughTask: ScheduledFuture<*>? = null
     private var shortBlankTask: ScheduledFuture<*>? = null
+    private var delayedOsUpTask: ScheduledFuture<*>? = null
 
     @Volatile
     var isActive: Boolean = false
@@ -406,6 +454,9 @@ internal class PowerKeyGrabber(
             return false
         }
 
+        // Start persistent kernel uinput passthrough before entering poll loop so forwarding is <1ms.
+        uinputEmitter.start()
+
         chordState.reset()
         synchronized(lock) {
             grabbedFds = openedGrabbed
@@ -414,7 +465,8 @@ internal class PowerKeyGrabber(
             wakePipeWrite = pipe[1]
             running.set(true)
             isActive = true
-            statusDetail = "ok:${grabbedPaths.joinToString(",")}"
+            val uinputTag = if (uinputEmitter.isUsingKernelUinput) "+uinput" else ""
+            statusDetail = "ok:${grabbedPaths.joinToString(",")}$uinputTag"
 
             val grabbedSnapshot = openedGrabbed.toList()
             val observedSnapshot = openedObserved.toList()
@@ -458,6 +510,8 @@ internal class PowerKeyGrabber(
             }
         }
 
+        uinputEmitter.stop()
+
         synchronized(lock) {
             if (!running.get()) {
                 closeAllFdsLocked()
@@ -481,18 +535,20 @@ internal class PowerKeyGrabber(
 
     private fun cancelAllTimers() {
         synchronized(timerLock) {
-            longPressTask?.cancel(false)
-            longPressTask = null
+            holdPassthroughTask?.cancel(false)
+            holdPassthroughTask = null
             shortBlankTask?.cancel(false)
             shortBlankTask = null
+            delayedOsUpTask?.cancel(false)
+            delayedOsUpTask = null
         }
     }
 
     private fun applyDecision(decision: PowerChordDecision) {
-        if (decision.cancelLongPress) {
+        if (decision.cancelHoldPassthrough) {
             synchronized(timerLock) {
-                longPressTask?.cancel(false)
-                longPressTask = null
+                holdPassthroughTask?.cancel(false)
+                holdPassthroughTask = null
             }
         }
         if (decision.cancelPendingBlank) {
@@ -501,36 +557,72 @@ internal class PowerKeyGrabber(
                 shortBlankTask = null
             }
         }
+        if (decision.cancelDelayedOsPowerUp) {
+            synchronized(timerLock) {
+                delayedOsUpTask?.cancel(false)
+                delayedOsUpTask = null
+            }
+        }
+        // Always flush any pending UP before emitting a new DOWN.
+        if (decision.emitOsPowerUp) {
+            uinputEmitter.emitPowerKey(isDown = false)
+        }
+        if (decision.emitOsPowerDown) {
+            uinputEmitter.emitPowerKey(isDown = true)
+        }
+        if (decision.emitOsPowerPulse) {
+            uinputEmitter.emitPowerKey(isDown = true)
+            timerScheduler.schedule({
+                uinputEmitter.emitPowerKey(isDown = false)
+            }, PowerKeyChordStateMachine.PULSE_DURATION_MS, TimeUnit.MILLISECONDS)
+        }
         if (decision.triggerPowerWake) {
             runCatching { onPowerWake() }
         }
         if (decision.triggerVolumeWake) {
             runCatching { onVolumeWake() }
         }
-        if (decision.triggerScreenshotChord) {
-            runCatching { onScreenshotChord() }
-        }
-        if (decision.scheduleLongPress) {
+
+        val holdSeq = decision.scheduleHoldPassthroughSeq
+        if (holdSeq != null) {
             synchronized(timerLock) {
-                longPressTask?.cancel(false)
-                longPressTask = timerScheduler.schedule({
-                    if (running.get() && chordState.onLongPressTimerFired(SystemClock.elapsedRealtime())) {
-                        runCatching { onLongPowerPress() }
+                holdPassthroughTask?.cancel(false)
+                holdPassthroughTask = timerScheduler.schedule({
+                    if (running.get()) {
+                        val timerDecision = chordState.onHoldPassthroughTimerFired(
+                            holdSeq,
+                            SystemClock.elapsedRealtime()
+                        )
+                        applyDecision(timerDecision)
                     }
-                }, PowerKeyChordStateMachine.LONG_PRESS_MS, TimeUnit.MILLISECONDS)
+                }, PowerKeyChordStateMachine.HOLD_PASSTHROUGH_MS, TimeUnit.MILLISECONDS)
             }
         }
-        val seq = decision.scheduleShortBlankSeq
-        if (seq != null) {
+
+        val blankSeq = decision.scheduleShortBlankSeq
+        if (blankSeq != null) {
             synchronized(timerLock) {
                 shortBlankTask?.cancel(false)
                 shortBlankTask = timerScheduler.schedule({
                     if (running.get() &&
-                        chordState.onShortBlankTimerFired(seq, SystemClock.elapsedRealtime(), isDisplayBlanked())
+                        chordState.onShortBlankTimerFired(blankSeq, SystemClock.elapsedRealtime(), isDisplayBlanked())
                     ) {
                         runCatching { onShortPowerBlank() }
                     }
                 }, PowerKeyChordStateMachine.POST_RELEASE_CHORD_GRACE_MS, TimeUnit.MILLISECONDS)
+            }
+        }
+
+        val upDelayMs = decision.scheduleOsPowerUpDelayMs
+        val upSeq = decision.scheduleOsPowerUpSeq
+        if (upDelayMs != null && upSeq != null) {
+            synchronized(timerLock) {
+                delayedOsUpTask?.cancel(false)
+                delayedOsUpTask = timerScheduler.schedule({
+                    if (chordState.onDelayedOsPowerUpTimerFired(upSeq)) {
+                        uinputEmitter.emitPowerKey(isDown = false)
+                    }
+                }, upDelayMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
             }
         }
     }
@@ -624,7 +716,7 @@ internal class PowerKeyGrabber(
                             )
                             applyDecision(decision)
 
-                            // Only forward non-Power volume keys that came from a GRABBED shared node (e.g. qpnp_pon).
+                            // Forward non-Power volume keys that came from a GRABBED shared node (e.g. qpnp_pon).
                             if (isGrabbed && !decision.triggerVolumeWake) {
                                 val androidKey = when (ev.code) {
                                     PowerKeyDeviceScanner.KEY_VOLUMEDOWN -> KeyEvent.KEYCODE_VOLUME_DOWN
@@ -633,10 +725,8 @@ internal class PowerKeyGrabber(
                                 }
                                 if (androidKey != null) {
                                     if (isDown) {
-                                        if (!decision.suppressGrabbedKeyForward) {
-                                            forwardedGrabbedKeys.add(androidKey)
-                                            onForwardKey(androidKey, true)
-                                        }
+                                        forwardedGrabbedKeys.add(androidKey)
+                                        onForwardKey(androidKey, true)
                                     } else if (forwardedGrabbedKeys.remove(androidKey)) {
                                         onForwardKey(androidKey, false)
                                     }
@@ -653,6 +743,7 @@ internal class PowerKeyGrabber(
         } finally {
             cancelAllTimers()
             chordState.reset()
+            uinputEmitter.stop()
             synchronized(lock) {
                 isActive = false
                 running.set(false)
@@ -686,8 +777,8 @@ internal class PowerKeyGrabber(
         }
 
         /**
-         * Forwards non-Power hardware keys (e.g. Vol Down if shared on Qualcomm qpnp_pon)
-         * via IInputManager so normal volume adjustments stay seamless while Power is grabbed.
+         * Fallback key injector (used for shared grabbed qpnp_pon volume keys or Android 7-10
+         * devices without `/system/bin/uinput`).
          */
         fun injectKeyEvent(keyCode: Int, isDown: Boolean) {
             val now = SystemClock.uptimeMillis()

@@ -164,14 +164,21 @@ internal object ShizukuPowerBridge {
                 3 -> pkg
                 4 -> null as WorkSource?
                 5 -> null as String?
-                6 -> if (paramTypes[6] == Int::class.javaPrimitiveType) DEFAULT_DISPLAY else null
-                else -> null
+                6 -> if (paramTypes[6] == Int::class.javaPrimitiveType) DEFAULT_DISPLAY else defaultForType(paramTypes[6])
+                else -> defaultForType(paramTypes[idx])
             }
         }
         return runCatching {
             method.invoke(svc, *args)
             true
         }.getOrDefault(false)
+    }
+
+    private fun defaultForType(type: Class<*>): Any? = when (type) {
+        Int::class.javaPrimitiveType -> 0
+        Long::class.javaPrimitiveType -> 0L
+        Boolean::class.javaPrimitiveType -> false
+        else -> null
     }
 
     private fun invokeRelease(token: IBinder) {

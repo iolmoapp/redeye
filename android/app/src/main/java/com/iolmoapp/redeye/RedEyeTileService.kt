@@ -27,22 +27,36 @@ open class RedEyeTileService : TileService() {
         syncTile()
     }
 
+    /**
+     * 3-step cycle on tap:
+     * 1. Off (Sleep Enabled) -> Kernel Awake (awake=true, keepScreenOn=false)
+     * 2. Kernel Awake -> Kernel + Screen (awake=true, keepScreenOn=true)
+     * 3. Kernel + Screen -> Off (awake=false, keepScreenOn=false)
+     */
     override fun onClick() {
         super.onClick()
         ShizukuController.init(this)
-        if (RedEyeState.isAwake) {
-            RedEyeService.stop(this)
-            syncTile(awake = false)
+        if (!RedEyeState.isAwake) {
+            RedEyeState.setKeepScreenOn(this, false)
+            try {
+                startServiceDirectly()
+                syncTile(awake = true, keepScreenOn = false)
+            } catch (_: Exception) {
+                // Android 14/15 may block direct FGS start from QS tile; bridge via invisible Activity.
+                launchTrampoline()
+            }
             return
         }
 
-        try {
-            startServiceDirectly()
-            syncTile(awake = true)
-        } catch (_: Exception) {
-            // Android 14/15 may block direct FGS start from QS tile; bridge via invisible Activity.
-            launchTrampoline()
+        if (!RedEyeState.isKeepScreenOn(this)) {
+            RedEyeService.setKeepScreenOn(this, true)
+            syncTile(awake = true, keepScreenOn = true)
+            return
         }
+
+        RedEyeState.setKeepScreenOn(this, false)
+        RedEyeService.stop(this)
+        syncTile(awake = false, keepScreenOn = false)
     }
 
     internal open fun startServiceDirectly() {
@@ -67,19 +81,24 @@ open class RedEyeTileService : TileService() {
         }
     }
 
-    internal fun syncTile(awake: Boolean = RedEyeState.isAwake) {
+    internal fun syncTile(
+        awake: Boolean = RedEyeState.isAwake,
+        keepScreenOn: Boolean = RedEyeState.isKeepScreenOn(this)
+    ) {
         val tile = qsTile ?: return
         tile.state = if (awake) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = getString(R.string.app_name)
-        tile.icon = Icon.createWithResource(
-            this,
-            if (awake) R.drawable.ic_tile_awake else R.drawable.ic_tile_sleep
-        )
+        val iconRes = when {
+            awake && keepScreenOn -> R.drawable.ic_tile_awake_screen
+            awake -> R.drawable.ic_tile_awake
+            else -> R.drawable.ic_tile_sleep
+        }
+        tile.icon = Icon.createWithResource(this, iconRes)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val status = getString(
                 when {
-                    awake && RedEyeState.isKeepScreenOn(this) -> R.string.status_awake_screen_on
-                    awake -> R.string.status_awake
+                    awake && keepScreenOn -> R.string.mode_kernel_screen_awake
+                    awake -> R.string.mode_kernel_awake
                     else -> R.string.status_sleep
                 }
             )

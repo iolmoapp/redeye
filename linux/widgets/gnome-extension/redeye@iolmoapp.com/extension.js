@@ -49,8 +49,13 @@ class RedEyeIndicator extends QuickSettings.SystemIndicator {
     setAwakeState(awake, keepScreenOn) {
         this._toggle.checked = awake;
         this._indicator.visible = awake;
+        const iconName = (awake && keepScreenOn)
+            ? 'display-brightness-symbolic'
+            : 'preferences-desktop-screensaver-symbolic';
+        this._toggle.iconName = iconName;
+        this._indicator.iconName = iconName;
         if (awake) {
-            this._toggle.subtitle = keepScreenOn ? 'Awake · Screen On' : 'Staying Awake';
+            this._toggle.subtitle = keepScreenOn ? 'Kernel + Screen' : 'Kernel Awake';
         } else {
             this._toggle.subtitle = 'Sleep Enabled';
         }
@@ -87,7 +92,7 @@ export default class RedEyeQuickSettingsExtension extends Extension {
         this._busy = true;
         try {
             const proc = Gio.Subprocess.new(
-                [resolveRedEyeBin(), '--toggle'],
+                [resolveRedEyeBin(), '--cycle'],
                 Gio.SubprocessFlags.NONE
             );
             proc.wait_async(null, () => {

@@ -12,12 +12,12 @@ PlasmoidItem {
     property bool awake: false
     property bool keepScreenOn: false
     readonly property string statusCommand: "redeye --status"
-    readonly property string toggleCommand: "redeye --toggle"
+    readonly property string toggleCommand: "redeye --cycle"
 
     toolTipMainText: "RedEye"
     toolTipSubText: awake
-        ? (keepScreenOn ? "Staying Awake · Screen On — Click to allow sleep" : "Staying Awake — Click to allow sleep")
-        : "Sleep Enabled — Click to keep awake"
+        ? (keepScreenOn ? "Kernel + Screen — Click to allow sleep" : "Kernel Awake — Click for Kernel + Screen")
+        : "Sleep Enabled — Click for Kernel Awake"
 
     Plasma5Support.DataSource {
         id: executable
@@ -116,10 +116,10 @@ PlasmoidItem {
 
                     PlasmaComponents.Label {
                         text: root.awake
-                            ? (root.keepScreenOn ? "Awake · Screen On" : "Staying Awake")
+                            ? (root.keepScreenOn ? "Kernel + Screen" : "Kernel Awake")
                             : "Sleep Enabled"
                         font.pointSize: 9
-                        color: root.awake ? "#ffab2e" : "#99ffffff"
+                        color: root.awake ? (root.keepScreenOn ? "#ffd036" : "#ffab2e") : "#99ffffff"
                     }
                 }
 

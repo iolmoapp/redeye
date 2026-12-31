@@ -2,16 +2,74 @@ import AppKit
 import AppIntents
 import Foundation
 import IOKit
+import IOKit.pwr_mgt
 import SwiftUI
 import WidgetKit
+
+enum RedEyeMode: Int, Sendable, Equatable {
+    case off = 0
+    case kernel = 1
+    case screen = 2
+
+    var next: RedEyeMode {
+        switch self {
+        case .off: return .kernel
+        case .kernel: return .screen
+        case .screen: return .off
+        }
+    }
+
+    var isAwake: Bool { self != .off }
+    var keepScreenOn: Bool { self == .screen }
+
+    var shortLabel: String {
+        switch self {
+        case .off: return "Sleep Enabled"
+        case .kernel: return "Kernel Awake"
+        case .screen: return "Kernel + Screen"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .off: return "cup.and.saucer"
+        case .kernel: return "cup.and.saucer.fill"
+        case .screen: return "sun.max.fill"
+        }
+    }
+
+    var tintColor: Color {
+        switch self {
+        case .off: return .orange
+        case .kernel: return .orange
+        case .screen: return .yellow
+        }
+    }
+
+    var notificationName: String {
+        switch self {
+        case .off: return RedEyeWidgetConstants.notifSetOff
+        case .kernel: return RedEyeWidgetConstants.notifSetKernel
+        case .screen: return RedEyeWidgetConstants.notifSetScreen
+        }
+    }
+
+    var urlString: String {
+        switch self {
+        case .off: return "redeye://set?mode=off&background=1"
+        case .kernel: return "redeye://set?mode=kernel&background=1"
+        case .screen: return "redeye://set?mode=screen&background=1"
+        }
+    }
+}
 
 enum RedEyeWidgetConstants {
     static let controlKind = "com.iolmoapp.redeye.control.awake"
     static let widgetKind = "com.iolmoapp.redeye.widget.awake"
     static let mainBundleID = "com.iolmoapp.redeye"
-    static let notifSetOn = "com.iolmoapp.redeye.control.setOn"
     static let notifSetOff = "com.iolmoapp.redeye.control.setOff"
-    static let notifToggle = "com.iolmoapp.redeye.control.toggle"
+    static let notifSetKernel = "com.iolmoapp.redeye.control.setKernel"
+    static let notifSetScreen = "com.iolmoapp.redeye.control.setScreen"
 
     /// Reads SleepDisabled directly from IOKit so the sandboxed WidgetKit extension never spawns subprocesses.
     static func readSleepDisabled() -> Bool {
@@ -29,30 +87,52 @@ enum RedEyeWidgetConstants {
         return (prop as? NSNumber)?.boolValue ?? false
     }
 
-    static func dispatchControlAction(
-        notificationName: String,
-        urlString: String,
-        expectedAwake: Bool
-    ) async {
+    /// Reads Keep Screen On from live IOKit assertions when permitted, falling back to shared read-only prefs.
+    static func readKeepScreenOn() -> Bool {
+        var raw: Unmanaged<CFDictionary>?
+        if IOPMCopyAssertionsByProcess(&raw) == kIOReturnSuccess,
+           let dict = raw?.takeRetainedValue() as? [NSNumber: [[String: Any]]] {
+            for (_, assertions) in dict {
+                for assertion in assertions {
+                    if let name = assertion["AssertName"] as? String, name == "RedEye Keep Screen On" {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        CFPreferencesAppSynchronize(mainBundleID as CFString)
+        if let val = CFPreferencesCopyAppValue("keepScreenOn" as CFString, mainBundleID as CFString) as? NSNumber {
+            return val.boolValue
+        }
+        return false
+    }
+
+    static func readCurrentMode() -> RedEyeMode {
+        guard readSleepDisabled() else { return .off }
+        return readKeepScreenOn() ? .screen : .kernel
+    }
+
+    static func dispatchMode(_ target: RedEyeMode) async {
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: mainBundleID)
         if !running.isEmpty {
             DistributedNotificationCenter.default().postNotificationName(
-                Notification.Name(notificationName),
+                Notification.Name(target.notificationName),
                 object: nil,
                 userInfo: nil,
                 deliverImmediately: true
             )
-        } else if let url = URL(string: urlString) {
+        } else if let url = URL(string: target.urlString) {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = false
             config.hides = true
             _ = try? await NSWorkspace.shared.open(url, configuration: config)
         }
 
-        // Wait briefly for RedEye.app to execute pmset so Control Center / Widget reflects the confirmed state.
+        // Wait briefly for RedEye.app to apply pmset + display assertion so Control Center reflects the new step.
         let deadline = Date().addingTimeInterval(running.isEmpty ? 2.5 : 1.2)
         while Date() < deadline {
-            if readSleepDisabled() == expectedAwake {
+            if readCurrentMode() == target {
                 break
             }
             try? await Task.sleep(nanoseconds: 60_000_000)
@@ -67,8 +147,8 @@ enum RedEyeWidgetConstants {
 
 @available(macOS 26.0, *)
 struct SetRedEyeAwakeIntent: SetValueIntent {
-    static var title: LocalizedStringResource = "Keep Mac Awake"
-    static var description = IntentDescription("Prevent or allow macOS sleep with RedEye.")
+    static var title: LocalizedStringResource = "Cycle RedEye Mode"
+    static var description = IntentDescription("Cycle RedEye between Off, Kernel Awake, and Kernel + Screen.")
     static var openAppWhenRun: Bool = false
 
     @Parameter(title: "Keep Awake")
@@ -83,40 +163,34 @@ struct SetRedEyeAwakeIntent: SetValueIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        await RedEyeWidgetConstants.dispatchControlAction(
-            notificationName: value ? RedEyeWidgetConstants.notifSetOn : RedEyeWidgetConstants.notifSetOff,
-            urlString: value ? "redeye://set?awake=1&background=1" : "redeye://set?awake=0&background=1",
-            expectedAwake: value
-        )
+        // 3-step cycle on every Control Center click: Off -> Kernel Awake -> Kernel + Screen -> Off.
+        let target = RedEyeWidgetConstants.readCurrentMode().next
+        await RedEyeWidgetConstants.dispatchMode(target)
         return .result()
     }
 }
 
 @available(macOS 14.0, *)
 struct ToggleRedEyeIntent: AppIntent {
-    static var title: LocalizedStringResource = "Toggle RedEye"
-    static var description = IntentDescription("Toggle RedEye sleep lock on or off.")
+    static var title: LocalizedStringResource = "Cycle RedEye Mode"
+    static var description = IntentDescription("Cycle RedEye between Off, Kernel Awake, and Kernel + Screen.")
     static var openAppWhenRun: Bool = false
 
     init() {}
 
     func perform() async throws -> some IntentResult {
-        let target = !RedEyeWidgetConstants.readSleepDisabled()
-        await RedEyeWidgetConstants.dispatchControlAction(
-            notificationName: target ? RedEyeWidgetConstants.notifSetOn : RedEyeWidgetConstants.notifSetOff,
-            urlString: target ? "redeye://set?awake=1&background=1" : "redeye://set?awake=0&background=1",
-            expectedAwake: target
-        )
+        let target = RedEyeWidgetConstants.readCurrentMode().next
+        await RedEyeWidgetConstants.dispatchMode(target)
         return .result()
     }
 }
 
 @available(macOS 26.0, *)
 struct RedEyeControlValueProvider: ControlValueProvider {
-    var previewValue: Bool { true }
+    var previewValue: RedEyeMode { .kernel }
 
-    func currentValue() async throws -> Bool {
-        RedEyeWidgetConstants.readSleepDisabled()
+    func currentValue() async throws -> RedEyeMode {
+        RedEyeWidgetConstants.readCurrentMode()
     }
 }
 
@@ -126,40 +200,37 @@ struct RedEyeControlWidget: ControlWidget {
         StaticControlConfiguration(
             kind: RedEyeWidgetConstants.controlKind,
             provider: RedEyeControlValueProvider()
-        ) { isAwake in
+        ) { mode in
             ControlWidgetToggle(
                 "RedEye",
-                isOn: isAwake,
+                isOn: mode.isAwake,
                 action: SetRedEyeAwakeIntent()
-            ) { on in
-                Label(
-                    on ? "Staying Awake" : "Sleep Enabled",
-                    systemImage: on ? "cup.and.saucer.fill" : "cup.and.saucer"
-                )
+            ) { _ in
+                Label(mode.shortLabel, systemImage: mode.symbolName)
             }
-            .tint(.orange)
+            .tint(mode.tintColor)
         }
         .displayName("RedEye")
-        .description("Keep your Mac awake with one click.")
+        .description("3-step switch: Off, Kernel Awake, Kernel + Screen.")
     }
 }
 
 struct RedEyeWidgetEntry: TimelineEntry {
     let date: Date
-    let isAwake: Bool
+    let mode: RedEyeMode
 }
 
 struct RedEyeTimelineProvider: TimelineProvider {
     func placeholder(in context: Context) -> RedEyeWidgetEntry {
-        RedEyeWidgetEntry(date: .now, isAwake: true)
+        RedEyeWidgetEntry(date: .now, mode: .kernel)
     }
 
     func getSnapshot(in context: Context, completion: @escaping (RedEyeWidgetEntry) -> Void) {
-        completion(RedEyeWidgetEntry(date: .now, isAwake: RedEyeWidgetConstants.readSleepDisabled()))
+        completion(RedEyeWidgetEntry(date: .now, mode: RedEyeWidgetConstants.readCurrentMode()))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<RedEyeWidgetEntry>) -> Void) {
-        let entry = RedEyeWidgetEntry(date: .now, isAwake: RedEyeWidgetConstants.readSleepDisabled())
+        let entry = RedEyeWidgetEntry(date: .now, mode: RedEyeWidgetConstants.readCurrentMode())
         let nextRefresh = Date().addingTimeInterval(180)
         completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
     }
@@ -170,6 +241,23 @@ struct RedEyeDesktopWidgetView: View {
 
     private let amberLight = Color(red: 1.0, green: 0.67, blue: 0.18)
     private let amberDeep = Color(red: 0.96, green: 0.42, blue: 0.06)
+    private let goldBright = Color(red: 1.0, green: 0.84, blue: 0.25)
+
+    private var accent: Color {
+        switch entry.mode {
+        case .off: return Color.white.opacity(0.55)
+        case .kernel: return amberLight
+        case .screen: return goldBright
+        }
+    }
+
+    private var thumbAlignment: Alignment {
+        switch entry.mode {
+        case .off: return .leading
+        case .kernel: return .center
+        case .screen: return .trailing
+        }
+    }
 
     var body: some View {
         Button(intent: ToggleRedEyeIntent()) {
@@ -177,25 +265,27 @@ struct RedEyeDesktopWidgetView: View {
                 HStack(alignment: .center) {
                     ZStack {
                         Circle()
-                            .fill(entry.isAwake ? amberLight.opacity(0.22) : Color.white.opacity(0.08))
+                            .fill(entry.mode.isAwake ? accent.opacity(0.22) : Color.white.opacity(0.08))
                             .frame(width: 40, height: 40)
 
-                        Image(systemName: entry.isAwake ? "cup.and.saucer.fill" : "cup.and.saucer")
+                        Image(systemName: entry.mode.symbolName)
                             .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(entry.isAwake ? amberLight : Color.white.opacity(0.55))
+                            .foregroundStyle(accent)
                     }
 
                     Spacer()
 
-                    // Visual switch pill
-                    ZStack(alignment: entry.isAwake ? .trailing : .leading) {
+                    // 3-position switch pill: Left = Off, Center = Kernel, Right = Kernel + Screen
+                    ZStack(alignment: thumbAlignment) {
                         Capsule(style: .continuous)
                             .fill(
-                                entry.isAwake
-                                    ? AnyShapeStyle(LinearGradient(colors: [amberLight, amberDeep], startPoint: .leading, endPoint: .trailing))
-                                    : AnyShapeStyle(Color.white.opacity(0.16))
+                                entry.mode == .screen
+                                    ? AnyShapeStyle(LinearGradient(colors: [goldBright, amberLight], startPoint: .leading, endPoint: .trailing))
+                                    : entry.mode == .kernel
+                                        ? AnyShapeStyle(LinearGradient(colors: [amberLight, amberDeep], startPoint: .leading, endPoint: .trailing))
+                                        : AnyShapeStyle(Color.white.opacity(0.16))
                             )
-                            .frame(width: 42, height: 24)
+                            .frame(width: 48, height: 24)
 
                         Circle()
                             .fill(Color.white)
@@ -212,12 +302,12 @@ struct RedEyeDesktopWidgetView: View {
 
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(entry.isAwake ? amberLight : Color.white.opacity(0.32))
+                        .fill(entry.mode.isAwake ? accent : Color.white.opacity(0.32))
                         .frame(width: 6, height: 6)
 
-                    Text(entry.isAwake ? "Staying Awake" : "Sleep Enabled")
+                    Text(entry.mode.shortLabel)
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(entry.isAwake ? amberLight : Color.white.opacity(0.55))
+                        .foregroundStyle(accent)
                         .lineLimit(1)
                 }
                 .padding(.top, 2)
@@ -235,9 +325,9 @@ struct RedEyeDesktopWidgetView: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                if entry.isAwake {
+                if entry.mode.isAwake {
                     RadialGradient(
-                        colors: [amberLight.opacity(0.24), Color.clear],
+                        colors: [accent.opacity(0.24), Color.clear],
                         center: .topLeading,
                         startRadius: 4,
                         endRadius: 120
@@ -257,7 +347,7 @@ struct RedEyeStatusWidget: Widget {
             RedEyeDesktopWidgetView(entry: entry)
         }
         .configurationDisplayName("RedEye")
-        .description("One-click system sleep lock switch.")
+        .description("3-step switch: Off, Kernel Awake, Kernel + Screen.")
         .supportedFamilies([.systemSmall])
     }
 }

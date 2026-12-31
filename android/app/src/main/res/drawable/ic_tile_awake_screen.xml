@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Sun core -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,7 A5,5 0 1,0 12,17 A5,5 0 1,0 12,7 Z" />
+    <!-- 8 rays -->
+    <path
+        android:pathData="M12,2 V4.5 M12,19.5 V22 M2,12 H4.5 M19.5,12 H22 M4.93,4.93 L6.7,6.7 M17.3,17.3 L19.07,19.07 M19.07,4.93 L17.3,6.7 M6.7,17.3 L4.93,19.07"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.0"
+        android:strokeLineCap="round" />
+</vector>

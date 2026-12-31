@@ -1,5 +1,6 @@
 package com.iolmoapp.redeye
 
+import android.Manifest
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.StatusBarManager
@@ -7,6 +8,7 @@ import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
@@ -99,6 +101,13 @@ class MainActivity : Activity() {
         refreshShizukuUi()
         refreshScreenOffUi()
         refreshTileAndBatteryHints()
+        maybeRequestNotificationPermission()
+    }
+
+    private fun maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        runCatching { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4002) }
     }
 
     override fun onStart() {

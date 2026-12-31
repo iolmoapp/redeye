@@ -51,22 +51,35 @@ public partial class MiniWidgetWindow : Window
 
     public void UpdateState(bool isAwake, bool keepScreenOn, bool isBusy)
     {
-        WidgetStatusText.Text = isAwake
-            ? (keepScreenOn ? "Awake · Screen" : "Awake")
-            : "Sleep";
-        WidgetStatusText.Foreground = isAwake
-            ? new SolidColorBrush(MediaColor.FromRgb(255, 171, 46))
-            : new SolidColorBrush(MediaColor.FromArgb(155, 255, 255, 255));
+        bool screenMode = isAwake && keepScreenOn;
+        WidgetStatusText.Text = screenMode
+            ? "Kernel + Screen"
+            : (isAwake ? "Kernel Awake" : "Sleep");
+        WidgetStatusText.Foreground = screenMode
+            ? new SolidColorBrush(MediaColor.FromRgb(255, 208, 54))
+            : isAwake
+                ? new SolidColorBrush(MediaColor.FromRgb(255, 171, 46))
+                : new SolidColorBrush(MediaColor.FromArgb(155, 255, 255, 255));
 
         WidgetMugImage.Opacity = isAwake ? 1.0 : 0.50;
-        WidgetBorder.BorderBrush = isAwake
-            ? new SolidColorBrush(MediaColor.FromArgb(128, 255, 171, 46))
-            : new SolidColorBrush(MediaColor.FromArgb(38, 255, 255, 255));
+        WidgetBorder.BorderBrush = screenMode
+            ? new SolidColorBrush(MediaColor.FromArgb(160, 255, 208, 54))
+            : isAwake
+                ? new SolidColorBrush(MediaColor.FromArgb(128, 255, 171, 46))
+                : new SolidColorBrush(MediaColor.FromArgb(38, 255, 255, 255));
 
         WidgetToggleButton.IsEnabled = !isBusy;
         WidgetSwitchTrack.Opacity = isBusy ? 0.65 : 1.0;
 
-        if (isAwake)
+        if (screenMode)
+        {
+            WidgetSwitchTrack.Background = new LinearGradientBrush(
+                MediaColor.FromRgb(255, 212, 62),
+                MediaColor.FromRgb(255, 168, 36),
+                0
+            );
+        }
+        else if (isAwake)
         {
             WidgetSwitchTrack.Background = new LinearGradientBrush(
                 MediaColor.FromRgb(255, 171, 46),
@@ -79,7 +92,9 @@ public partial class MiniWidgetWindow : Window
             WidgetSwitchTrack.Background = new SolidColorBrush(MediaColor.FromRgb(48, 51, 64));
         }
 
-        var anim = new DoubleAnimation(isAwake ? 20 : 0, TimeSpan.FromMilliseconds(180))
+        // 3-position thumb: 0 = Off, 10 = Kernel Awake (center), 20 = Kernel + Screen (right).
+        double targetX = screenMode ? 20 : (isAwake ? 10 : 0);
+        var anim = new DoubleAnimation(targetX, TimeSpan.FromMilliseconds(180))
         {
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
         };
