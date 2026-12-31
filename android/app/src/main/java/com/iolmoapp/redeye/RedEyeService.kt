@@ -696,6 +696,42 @@ class RedEyeService : Service() {
             }
         }
 
+        fun setMode(context: Context, mode: Int) {
+            val appCtx = context.applicationContext
+            when (mode) {
+                RedEyeSwitchView.MODE_KERNEL -> {
+                    RedEyeState.setKeepScreenOn(appCtx, false)
+                    if (RedEyeState.isAwake) {
+                        setKeepScreenOn(appCtx, false)
+                    } else {
+                        start(appCtx)
+                    }
+                }
+                RedEyeSwitchView.MODE_SCREEN -> {
+                    if (RedEyeState.isAwake) {
+                        setKeepScreenOn(appCtx, true)
+                    } else {
+                        RedEyeState.setKeepScreenOn(appCtx, true)
+                        start(appCtx)
+                    }
+                }
+                else -> {
+                    RedEyeState.setKeepScreenOn(appCtx, false)
+                    stop(appCtx)
+                }
+            }
+        }
+
+        fun cycleMode(context: Context) {
+            val appCtx = context.applicationContext
+            val nextMode = when {
+                !RedEyeState.isAwake -> RedEyeSwitchView.MODE_KERNEL
+                !RedEyeState.isKeepScreenOn(appCtx) -> RedEyeSwitchView.MODE_SCREEN
+                else -> RedEyeSwitchView.MODE_OFF
+            }
+            setMode(appCtx, nextMode)
+        }
+
         fun toggle(context: Context) {
             if (RedEyeState.isAwake) {
                 stop(context)

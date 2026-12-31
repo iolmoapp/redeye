@@ -8,9 +8,15 @@ final class AppState: ObservableObject {
     @Published var isBusy: Bool = false
     @Published var errorMessage: String? = nil
 
-    var onToggleRequested: (() -> Void)?
+    /// 0 = Off (Sleep Enabled), 1 = Kernel Awake, 2 = Kernel + Screen
+    var selectedMode: Int {
+        guard isSleepDisabled else { return 0 }
+        return keepScreenOn ? 2 : 1
+    }
+
+    var onModeSelected: ((Int) -> Void)?
+    var onCycleRequested: (() -> Void)?
     var onSetupRequested: (() -> Void)?
-    var onKeepScreenOnToggled: ((Bool) -> Void)?
 }
 
 struct DashboardView: View {
@@ -20,6 +26,19 @@ struct DashboardView: View {
     private let bgBottom = Color(red: 0.065, green: 0.07, blue: 0.088)
     private let amberLight = Color(red: 1.0, green: 0.67, blue: 0.18)
     private let amberDeep = Color(red: 0.96, green: 0.42, blue: 0.06)
+    private let goldBright = Color(red: 1.0, green: 0.84, blue: 0.25)
+
+    private var activeMode: Int {
+        state.isSetupComplete ? state.selectedMode : 0
+    }
+
+    private var accentColor: Color {
+        switch activeMode {
+        case 2: return goldBright
+        case 1: return amberLight
+        default: return Color.white.opacity(0.55)
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -29,25 +48,25 @@ struct DashboardView: View {
             // Ambient radial glow behind the mug when awake
             RadialGradient(
                 colors: [
-                    (state.isSetupComplete && state.isSleepDisabled ? amberLight.opacity(0.24) : Color.white.opacity(0.04)),
+                    (activeMode == 2 ? goldBright.opacity(0.28) : activeMode == 1 ? amberLight.opacity(0.22) : Color.white.opacity(0.04)),
                     Color.clear
                 ],
                 center: UnitPoint(x: 0.5, y: 0.30),
                 startRadius: 8,
                 endRadius: 175
             )
-            .animation(.easeInOut(duration: 0.45), value: state.isSleepDisabled)
+            .animation(.easeInOut(duration: 0.4), value: activeMode)
             .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                Spacer(minLength: 24)
+                Spacer(minLength: 26)
 
-                MugGraphicView(isAwake: state.isSetupComplete && state.isSleepDisabled)
+                MugGraphicView(mode: activeMode)
                     .frame(width: 126, height: 126)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         if state.isSetupComplete && !state.isBusy {
-                            state.onToggleRequested?()
+                            state.onCycleRequested?()
                         }
                     }
 
@@ -61,7 +80,7 @@ struct DashboardView: View {
                 } else if !state.isSetupComplete {
                     setupSection
                 } else {
-                    toggleSection
+                    modeSection
                 }
 
                 if let err = state.errorMessage {
@@ -74,22 +93,23 @@ struct DashboardView: View {
                         .padding(.top, 12)
                 }
 
-                Spacer(minLength: 20)
+                Spacer(minLength: 22)
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, 22)
         }
-        .frame(width: 310, height: 416)
+        .frame(width: 310, height: 356)
         .preferredColorScheme(.dark)
     }
 
     private var statusText: String {
-        if state.isSleepDisabled {
-            return state.keepScreenOn ? "Staying Awake · Screen On" : "Staying Awake"
+        switch activeMode {
+        case 2: return "Kernel + Screen"
+        case 1: return "Kernel Awake"
+        default: return "Sleep Enabled"
         }
-        return "Sleep Enabled"
     }
 
-    private var toggleSection: some View {
+    private var modeSection: some View {
         VStack(spacing: 18) {
             VStack(spacing: 5) {
                 Text("RedEye")
@@ -98,66 +118,27 @@ struct DashboardView: View {
 
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(state.isSleepDisabled ? amberLight : Color.white.opacity(0.28))
+                        .fill(activeMode > 0 ? accentColor : Color.white.opacity(0.28))
                         .frame(width: 7, height: 7)
-                        .shadow(color: state.isSleepDisabled ? amberLight.opacity(0.8) : .clear, radius: 4)
+                        .shadow(color: activeMode > 0 ? accentColor.opacity(0.8) : .clear, radius: 4)
 
                     Text(statusText)
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(state.isSleepDisabled ? amberLight : Color.white.opacity(0.55))
+                        .foregroundColor(accentColor)
                 }
-                .animation(.easeInOut(duration: 0.25), value: state.isSleepDisabled)
+                .animation(.easeInOut(duration: 0.22), value: activeMode)
             }
 
-            RedEyeToggleSwitch(
-                isOn: state.isSleepDisabled,
+            RedEyeModeSelector(
+                selectedMode: activeMode,
                 isBusy: state.isBusy,
                 amberLight: amberLight,
-                amberDeep: amberDeep
-            ) {
-                state.onToggleRequested?()
+                amberDeep: amberDeep,
+                goldBright: goldBright
+            ) { mode in
+                state.onModeSelected?(mode)
             }
-            .padding(.top, 2)
-
-            keepScreenOnRow
-        }
-    }
-
-    private var keepScreenOnRow: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Keep Screen On")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(.white.opacity(0.9))
-
-                Text("While RedEye is on")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.white.opacity(0.48))
-            }
-
-            Spacer(minLength: 0)
-
-            CompactToggleSwitch(
-                isOn: state.keepScreenOn,
-                amberLight: amberLight,
-                amberDeep: amberDeep
-            ) {
-                state.onKeepScreenOnToggled?(!state.keepScreenOn)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.white.opacity(0.055))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
-                )
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            state.onKeepScreenOnToggled?(!state.keepScreenOn)
+            .padding(.top, 4)
         }
     }
 
@@ -200,99 +181,105 @@ struct DashboardView: View {
     }
 }
 
-private struct RedEyeToggleSwitch: View {
-    let isOn: Bool
+private struct RedEyeModeSelector: View {
+    let selectedMode: Int
     let isBusy: Bool
     let amberLight: Color
     let amberDeep: Color
-    let action: () -> Void
+    let goldBright: Color
+    let onSelect: (Int) -> Void
+
+    private let items: [(mode: Int, label: String, symbol: String)] = [
+        (0, "Off", "cup.and.saucer"),
+        (1, "Kernel", "cup.and.saucer.fill"),
+        (2, "+ Screen", "sun.max.fill")
+    ]
 
     var body: some View {
-        Button(action: action) {
-            ZStack {
+        GeometryReader { geo in
+            let inset: CGFloat = 4
+            let innerWidth = max(geo.size.width - inset * 2, 1)
+            let segWidth = innerWidth / 3.0
+
+            ZStack(alignment: .leading) {
                 Capsule(style: .continuous)
-                    .fill(
-                        isOn
-                            ? AnyShapeStyle(LinearGradient(colors: [amberLight, amberDeep], startPoint: .leading, endPoint: .trailing))
-                            : AnyShapeStyle(Color(red: 0.17, green: 0.18, blue: 0.22))
-                    )
+                    .fill(Color(red: 0.14, green: 0.145, blue: 0.18))
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(
-                                isOn ? Color.white.opacity(0.28) : Color.white.opacity(0.10),
-                                lineWidth: 1
-                            )
+                            .strokeBorder(Color.white.opacity(0.11), lineWidth: 1)
                     )
-                    .shadow(color: isOn ? amberDeep.opacity(0.45) : Color.black.opacity(0.35), radius: isOn ? 14 : 6, y: 4)
 
-                HStack {
-                    if isOn { Spacer(minLength: 0) }
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 42, height: 42)
-                        .shadow(color: Color.black.opacity(0.28), radius: 5, y: 2)
-                        .overlay {
-                            if isBusy {
-                                ProgressView()
-                                    .controlSize(.small)
+                // Sliding active segment pill
+                Capsule(style: .continuous)
+                    .fill(activeFill)
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.white.opacity(selectedMode == 0 ? 0.16 : 0.30), lineWidth: 1)
+                    )
+                    .shadow(
+                        color: selectedMode == 2
+                            ? goldBright.opacity(0.38)
+                            : selectedMode == 1
+                                ? amberDeep.opacity(0.42)
+                                : Color.black.opacity(0.28),
+                        radius: selectedMode > 0 ? 10 : 4,
+                        y: 2
+                    )
+                    .frame(width: segWidth, height: geo.size.height - inset * 2)
+                    .offset(x: inset + CGFloat(selectedMode) * segWidth)
+                    .animation(.spring(response: 0.28, dampingFraction: 0.78), value: selectedMode)
+
+                HStack(spacing: 0) {
+                    ForEach(items, id: \.mode) { item in
+                        let isSelected = selectedMode == item.mode
+                        Button(action: { onSelect(item.mode) }) {
+                            HStack(spacing: 4) {
+                                if isBusy && isSelected {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(item.mode == 0 ? .white : .black)
+                                } else {
+                                    Image(systemName: item.symbol)
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                Text(item.label)
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                    .lineLimit(1)
                             }
-                        }
-                        .padding(5)
-                    if !isOn { Spacer(minLength: 0) }
-                }
-            }
-            .frame(width: 102, height: 52)
-            .animation(.spring(response: 0.30, dampingFraction: 0.76), value: isOn)
-        }
-        .buttonStyle(.plain)
-        .disabled(isBusy)
-        .accessibilityLabel(isOn ? "Disable stay awake" : "Enable stay awake")
-    }
-}
-
-private struct CompactToggleSwitch: View {
-    let isOn: Bool
-    let amberLight: Color
-    let amberDeep: Color
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            ZStack {
-                Capsule(style: .continuous)
-                    .fill(
-                        isOn
-                            ? AnyShapeStyle(LinearGradient(colors: [amberLight, amberDeep], startPoint: .leading, endPoint: .trailing))
-                            : AnyShapeStyle(Color(red: 0.19, green: 0.20, blue: 0.25))
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(
-                                isOn ? Color.white.opacity(0.25) : Color.white.opacity(0.10),
-                                lineWidth: 1
+                            .foregroundColor(
+                                isSelected
+                                    ? (item.mode == 0 ? Color.white : Color(red: 0.08, green: 0.06, blue: 0.03))
+                                    : Color.white.opacity(0.58)
                             )
-                    )
-
-                HStack {
-                    if isOn { Spacer(minLength: 0) }
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 18, height: 18)
-                        .shadow(color: Color.black.opacity(0.25), radius: 2, y: 1)
-                        .padding(3)
-                    if !isOn { Spacer(minLength: 0) }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusy)
+                    }
                 }
+                .padding(.horizontal, inset)
             }
-            .frame(width: 42, height: 24)
-            .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isOn)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(isOn ? "Allow screen sleep when RedEye is on" : "Keep screen always on when RedEye is on")
+        .frame(width: 264, height: 46)
+    }
+
+    private var activeFill: AnyShapeStyle {
+        switch selectedMode {
+        case 2:
+            return AnyShapeStyle(LinearGradient(colors: [goldBright, amberLight], startPoint: .leading, endPoint: .trailing))
+        case 1:
+            return AnyShapeStyle(LinearGradient(colors: [amberLight, amberDeep], startPoint: .leading, endPoint: .trailing))
+        default:
+            return AnyShapeStyle(Color.white.opacity(0.15))
+        }
     }
 }
 
 private struct MugGraphicView: View {
-    let isAwake: Bool
+    let mode: Int
+
+    private var isAwake: Bool { mode > 0 }
 
     private static let mugImage: NSImage? = {
         if let url = Bundle.main.url(forResource: "mug-hero", withExtension: "png"),
@@ -304,12 +291,14 @@ private struct MugGraphicView: View {
 
     var body: some View {
         ZStack {
-            // Subtle warm pulsing halo when awake
+            // Subtle warm halo when awake; brighter gold halo when + Screen is active
             Circle()
                 .fill(
                     RadialGradient(
                         colors: [
-                            Color(red: 1.0, green: 0.62, blue: 0.14).opacity(isAwake ? 0.38 : 0.0),
+                            (mode == 2
+                                ? Color(red: 1.0, green: 0.80, blue: 0.22).opacity(0.46)
+                                : Color(red: 1.0, green: 0.62, blue: 0.14).opacity(isAwake ? 0.36 : 0.0)),
                             Color.clear
                         ],
                         center: .center,
@@ -317,7 +306,7 @@ private struct MugGraphicView: View {
                         endRadius: 72
                     )
                 )
-                .scaleEffect(isAwake ? 1.12 : 0.88)
+                .scaleEffect(mode == 2 ? 1.18 : (isAwake ? 1.10 : 0.88))
 
             if let nsImg = Self.mugImage {
                 Image(nsImage: nsImg)
@@ -328,30 +317,34 @@ private struct MugGraphicView: View {
                     .overlay(
                         RoundedRectangle(cornerRadius: 28, style: .continuous)
                             .strokeBorder(
-                                isAwake
-                                    ? Color(red: 1.0, green: 0.68, blue: 0.22).opacity(0.45)
-                                    : Color.white.opacity(0.10),
+                                mode == 2
+                                    ? Color(red: 1.0, green: 0.84, blue: 0.28).opacity(0.65)
+                                    : isAwake
+                                        ? Color(red: 1.0, green: 0.68, blue: 0.22).opacity(0.45)
+                                        : Color.white.opacity(0.10),
                                 lineWidth: 1.2
                             )
                     )
-                    .saturation(isAwake ? 1.12 : 0.12)
-                    .brightness(isAwake ? 0.04 : -0.14)
+                    .saturation(isAwake ? 1.14 : 0.12)
+                    .brightness(mode == 2 ? 0.08 : (isAwake ? 0.04 : -0.14))
                     .opacity(isAwake ? 1.0 : 0.62)
                     .shadow(
-                        color: isAwake
-                            ? Color(red: 1.0, green: 0.55, blue: 0.08).opacity(0.35)
-                            : Color.black.opacity(0.45),
+                        color: mode == 2
+                            ? Color(red: 1.0, green: 0.72, blue: 0.14).opacity(0.42)
+                            : isAwake
+                                ? Color(red: 1.0, green: 0.55, blue: 0.08).opacity(0.35)
+                                : Color.black.opacity(0.45),
                         radius: isAwake ? 18 : 10,
                         y: 6
                     )
             } else {
-                Image(systemName: isAwake ? "cup.and.saucer.fill" : "cup.and.saucer")
+                Image(systemName: mode == 2 ? "sun.max.fill" : (isAwake ? "cup.and.saucer.fill" : "cup.and.saucer"))
                     .resizable()
                     .scaledToFit()
                     .padding(24)
                     .foregroundColor(isAwake ? Color(red: 1.0, green: 0.67, blue: 0.18) : .white.opacity(0.4))
             }
         }
-        .animation(.easeInOut(duration: 0.35), value: isAwake)
+        .animation(.easeInOut(duration: 0.35), value: mode)
     }
 }

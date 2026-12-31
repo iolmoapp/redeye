@@ -81,19 +81,25 @@ public partial class App : System.Windows.Application
             {
                 var (toggleOk, toggleReport) = _controller.RunToggleRoundTripTest();
 
-                // Verify WPF MainWindow & MiniWidgetWindow click handlers fire cleanly
-                int clickCount = 0;
-                int screenToggleCount = 0;
+                // Verify WPF MainWindow 3-step selector & MiniWidgetWindow click handlers fire cleanly
+                var selectedModes = new List<int>();
+                int cycleClicks = 0;
                 var testWin = new MainWindow(
-                    onToggle: () => clickCount++,
-                    onToggleKeepScreenOn: () => screenToggleCount++,
+                    onSelectMode: mode => selectedModes.Add(mode),
+                    onCycleMode: () => cycleClicks++,
                     initialAwake: false,
                     initialKeepScreenOn: false
                 );
-                testWin.ToggleButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                testWin.ModeKernelButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                testWin.ModeScreenButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                testWin.ModeOffButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                 testWin.MugButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
-                testWin.KeepScreenOnButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                testWin.UpdateState(true, false, false, null);
+                bool winKernelOk = testWin.StatusText.Text == "Kernel Awake";
                 testWin.UpdateState(true, true, false, null);
+                bool winScreenOk = testWin.StatusText.Text == "Kernel + Screen";
+                testWin.UpdateState(false, false, false, null);
+                bool winOffOk = testWin.StatusText.Text == "Sleep Enabled";
 
                 int widgetClickCount = 0;
                 var testMini = new MiniWidgetWindow(
@@ -113,11 +119,11 @@ public partial class App : System.Windows.Application
                 bool widgetOk = widgetClickCount == 1 && kernelLabelOk && testMini.WidgetStatusText.Text == "Kernel + Screen";
                 testMini.ForceClose();
 
-                bool uiOk = clickCount == 2 && screenToggleCount == 1 &&
-                            testWin.StatusText.Text == "Staying Awake · Screen On" && widgetOk;
+                bool modesOk = selectedModes.SequenceEqual(new[] { 1, 2, 0 });
+                bool uiOk = modesOk && cycleClicks == 1 && winKernelOk && winScreenOk && winOffOk && widgetOk;
                 testWin.ForceClose();
 
-                report = $"{{\"selfCheck\":{report},\"toggleTest\":{toggleReport},\"uiClicks\":{clickCount},\"screenToggles\":{screenToggleCount},\"widgetClicks\":{widgetClickCount},\"widgetOk\":{(widgetOk ? "true" : "false")},\"uiOk\":{(uiOk ? "true" : "false")}}}";
+                report = $"{{\"selfCheck\":{report},\"toggleTest\":{toggleReport},\"modesOk\":{(modesOk ? "true" : "false")},\"cycleClicks\":{cycleClicks},\"widgetClicks\":{widgetClickCount},\"widgetOk\":{(widgetOk ? "true" : "false")},\"uiOk\":{(uiOk ? "true" : "false")}}}";
                 if (!string.IsNullOrEmpty(outArg)) File.WriteAllText(outArg, report);
                 Environment.Exit(toggleOk && uiOk ? 0 : 3);
                 return;
@@ -314,8 +320,8 @@ public partial class App : System.Windows.Application
         if (_dashboard == null)
         {
             _dashboard = new MainWindow(
-                onToggle: ToggleSleep,
-                onToggleKeepScreenOn: ToggleKeepScreenOn,
+                onSelectMode: SetMode,
+                onCycleMode: CycleMode,
                 initialAwake: _isSleepDisabled,
                 initialKeepScreenOn: _keepScreenOn
             );
@@ -332,33 +338,31 @@ public partial class App : System.Windows.Application
         _dashboard.Activate();
     }
 
-    public void CycleMode()
+    public void SetMode(int mode)
     {
         if (_isBusy) return;
-        if (!_isSleepDisabled)
+        bool targetAwake = mode > 0;
+        bool targetScreen = mode == 2;
+        _keepScreenOn = targetScreen;
+        _controller.SetKeepScreenOnEnabled(targetScreen);
+        if (_isSleepDisabled != targetAwake)
         {
-            // Step 1: Off -> Kernel Awake
-            _keepScreenOn = false;
-            _controller.SetKeepScreenOnEnabled(false);
-            ApplySleepTarget(true);
+            ApplySleepTarget(targetAwake);
         }
-        else if (!_keepScreenOn)
+        else
         {
-            // Step 2: Kernel Awake -> Kernel + Screen
-            _keepScreenOn = true;
-            _controller.SetKeepScreenOnEnabled(true);
             _controller.ApplyThreadExecutionState(_isSleepDisabled, _keepScreenOn);
             UpdateTrayInPlace();
             _dashboard?.UpdateState(_isSleepDisabled, _keepScreenOn, _isBusy, _lastMessage);
             _miniWidget?.UpdateState(_isSleepDisabled, _keepScreenOn, _isBusy);
         }
-        else
-        {
-            // Step 3: Kernel + Screen -> Off
-            _keepScreenOn = false;
-            _controller.SetKeepScreenOnEnabled(false);
-            ApplySleepTarget(false);
-        }
+    }
+
+    public void CycleMode()
+    {
+        if (_isBusy) return;
+        int current = !_isSleepDisabled ? 0 : (_keepScreenOn ? 2 : 1);
+        SetMode((current + 1) % 3);
     }
 
     public void ToggleSleep()

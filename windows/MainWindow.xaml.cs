@@ -10,50 +10,66 @@ namespace RedEye;
 
 public partial class MainWindow : Window
 {
-    private readonly Action _onToggle;
-    private readonly Action _onToggleKeepScreenOn;
+    private readonly Action<int> _onSelectMode;
+    private readonly Action _onCycleMode;
     private bool _forceClosing;
-    private bool _isAwake;
-    private bool _keepScreenOn;
 
-    public MainWindow(Action onToggle, Action onToggleKeepScreenOn, bool initialAwake, bool initialKeepScreenOn)
+    public MainWindow(Action<int> onSelectMode, Action onCycleMode, bool initialAwake, bool initialKeepScreenOn)
     {
         InitializeComponent();
-        _onToggle = onToggle;
-        _onToggleKeepScreenOn = onToggleKeepScreenOn;
+        _onSelectMode = onSelectMode;
+        _onCycleMode = onCycleMode;
         UpdateState(initialAwake, initialKeepScreenOn, false, null);
     }
 
     public void UpdateState(bool isAwake, bool keepScreenOn, bool isBusy, string? error)
     {
-        _isAwake = isAwake;
-        _keepScreenOn = keepScreenOn;
+        int mode = !isAwake ? 0 : (keepScreenOn ? 2 : 1);
 
-        StatusText.Text = isAwake
-            ? (keepScreenOn ? "Staying Awake · Screen On" : "Staying Awake")
-            : "Sleep Enabled";
-        StatusText.Foreground = isAwake
-            ? new SolidColorBrush(MediaColor.FromRgb(255, 171, 46))
-            : new SolidColorBrush(MediaColor.FromArgb(145, 255, 255, 255));
-        StatusDot.Fill = isAwake
-            ? new SolidColorBrush(MediaColor.FromRgb(255, 171, 46))
+        var accent = mode == 2
+            ? MediaColor.FromRgb(255, 212, 62)
+            : mode == 1
+                ? MediaColor.FromRgb(255, 171, 46)
+                : MediaColor.FromArgb(145, 255, 255, 255);
+
+        StatusText.Text = mode == 2
+            ? "Kernel + Screen"
+            : (mode == 1 ? "Kernel Awake" : "Sleep Enabled");
+        StatusText.Foreground = new SolidColorBrush(accent);
+        StatusDot.Fill = mode > 0
+            ? new SolidColorBrush(accent)
             : new SolidColorBrush(MediaColor.FromArgb(75, 255, 255, 255));
 
-        AmbientGlow.Opacity = isAwake ? 1.0 : 0.0;
+        AmbientGlow.Opacity = mode == 2 ? 1.0 : (mode == 1 ? 0.85 : 0.0);
         MugImage.Opacity = isAwake ? 1.0 : 0.50;
-        MugFrame.BorderBrush = isAwake
-            ? new SolidColorBrush(MediaColor.FromArgb(120, 255, 173, 56))
-            : new SolidColorBrush(MediaColor.FromArgb(30, 255, 255, 255));
+        MugFrame.BorderBrush = mode == 2
+            ? new SolidColorBrush(MediaColor.FromArgb(165, 255, 212, 62))
+            : mode == 1
+                ? new SolidColorBrush(MediaColor.FromArgb(120, 255, 173, 56))
+                : new SolidColorBrush(MediaColor.FromArgb(30, 255, 255, 255));
 
-        ToggleButton.IsEnabled = !isBusy;
         MugButton.IsEnabled = !isBusy;
-        ToggleTrack.Opacity = isBusy ? 0.65 : 1.0;
-        TaskbarToggleButton.Description = isAwake ? "Allow Sleep" : "Keep Awake";
+        ModeOffButton.IsEnabled = !isBusy;
+        ModeKernelButton.IsEnabled = !isBusy;
+        ModeScreenButton.IsEnabled = !isBusy;
+        ModeTrack.Opacity = isBusy ? 0.65 : 1.0;
+
+        TaskbarToggleButton.Description = mode == 0
+            ? "Kernel Awake"
+            : (mode == 1 ? "Kernel + Screen" : "Allow Sleep");
         TaskbarToggleButton.IsEnabled = !isBusy;
 
-        if (isAwake)
+        if (mode == 2)
         {
-            ToggleTrack.Background = new LinearGradientBrush(
+            ModeThumb.Background = new LinearGradientBrush(
+                MediaColor.FromRgb(255, 214, 64),
+                MediaColor.FromRgb(255, 165, 34),
+                0
+            );
+        }
+        else if (mode == 1)
+        {
+            ModeThumb.Background = new LinearGradientBrush(
                 MediaColor.FromRgb(255, 171, 46),
                 MediaColor.FromRgb(245, 107, 15),
                 0
@@ -61,33 +77,28 @@ public partial class MainWindow : Window
         }
         else
         {
-            ToggleTrack.Background = new SolidColorBrush(MediaColor.FromRgb(43, 46, 56));
+            ModeThumb.Background = new SolidColorBrush(MediaColor.FromArgb(40, 255, 255, 255));
         }
 
-        var anim = new DoubleAnimation(isAwake ? 50 : 0, TimeSpan.FromMilliseconds(220))
+        double targetX = mode * 85.0;
+        var anim = new DoubleAnimation(targetX, TimeSpan.FromMilliseconds(220))
         {
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
         };
-        ThumbTransform.BeginAnimation(TranslateTransform.XProperty, anim);
+        ModeThumbTransform.BeginAnimation(TranslateTransform.XProperty, anim);
 
-        if (keepScreenOn)
-        {
-            KeepScreenOnTrack.Background = new LinearGradientBrush(
-                MediaColor.FromRgb(255, 171, 46),
-                MediaColor.FromRgb(245, 107, 15),
-                0
-            );
-        }
-        else
-        {
-            KeepScreenOnTrack.Background = new SolidColorBrush(MediaColor.FromRgb(48, 51, 64));
-        }
+        var darkInk = new SolidColorBrush(MediaColor.FromRgb(20, 15, 8));
+        var activeWhite = new SolidColorBrush(MediaColor.FromRgb(255, 255, 255));
+        var muted = new SolidColorBrush(MediaColor.FromArgb(155, 255, 255, 255));
 
-        var screenAnim = new DoubleAnimation(keepScreenOn ? 18 : 0, TimeSpan.FromMilliseconds(180))
-        {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-        };
-        KeepScreenOnThumbTransform.BeginAnimation(TranslateTransform.XProperty, screenAnim);
+        ModeOffLabel.Foreground = mode == 0 ? activeWhite : muted;
+        ModeOffLabel.FontWeight = mode == 0 ? FontWeights.SemiBold : FontWeights.Medium;
+
+        ModeKernelLabel.Foreground = mode == 1 ? darkInk : muted;
+        ModeKernelLabel.FontWeight = mode == 1 ? FontWeights.SemiBold : FontWeights.Medium;
+
+        ModeScreenLabel.Foreground = mode == 2 ? darkInk : muted;
+        ModeScreenLabel.FontWeight = mode == 2 ? FontWeights.SemiBold : FontWeights.Medium;
 
         if (!string.IsNullOrWhiteSpace(error))
         {
@@ -142,18 +153,28 @@ public partial class MainWindow : Window
         Hide();
     }
 
-    private void ToggleButton_Click(object sender, RoutedEventArgs e)
+    private void MugButton_Click(object sender, RoutedEventArgs e)
     {
-        _onToggle();
+        _onCycleMode();
     }
 
-    private void KeepScreenOnButton_Click(object sender, RoutedEventArgs e)
+    private void ModeOffButton_Click(object sender, RoutedEventArgs e)
     {
-        _onToggleKeepScreenOn();
+        _onSelectMode(0);
+    }
+
+    private void ModeKernelButton_Click(object sender, RoutedEventArgs e)
+    {
+        _onSelectMode(1);
+    }
+
+    private void ModeScreenButton_Click(object sender, RoutedEventArgs e)
+    {
+        _onSelectMode(2);
     }
 
     private void TaskbarToggleButton_Click(object? sender, EventArgs e)
     {
-        _onToggle();
+        _onCycleMode();
     }
 }

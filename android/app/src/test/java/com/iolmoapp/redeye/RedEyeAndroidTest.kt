@@ -412,39 +412,37 @@ class RedEyeAndroidTest {
         assertEquals(app.getString(R.string.shizuku_status_adb_ready), activity.shizukuStatusText.text.toString())
         assertEquals(listOf(app.packageName), fakeService.whitelistCalls)
 
-        // Secondary Keep Screen On setting defaults OFF and persists when toggled
-        assertFalse(activity.keepScreenOnSwitch.isChecked)
-        assertFalse(RedEyeState.isKeepScreenOn(app))
-        activity.keepScreenOnSwitch.performClick()
-        assertTrue(activity.keepScreenOnSwitch.isChecked)
-        assertTrue(RedEyeState.isKeepScreenOn(app))
-        activity.keepScreenOnRow.performClick()
-        assertFalse(activity.keepScreenOnSwitch.isChecked)
+        // 3-step mode selector defaults to Off (0)
+        assertEquals(RedEyeSwitchView.MODE_OFF, activity.modeSelector.selectedMode)
         assertFalse(RedEyeState.isKeepScreenOn(app))
 
-        // Screen must still be allowed to enter standby by default (no FLAG_KEEP_SCREEN_ON)
-        assertFalse(activity.toggleSwitch.isChecked)
-        activity.toggleSwitch.performClick()
+        // Select Step 1: Kernel Awake -> starts RedEyeService with keepScreenOn=false, no FLAG_KEEP_SCREEN_ON
+        activity.modeSelector.selectMode(RedEyeSwitchView.MODE_KERNEL)
         val started = shadowOf(app).nextStartedService
         assertNotNull(started)
         assertEquals(RedEyeService.ACTION_START, started.action)
+        assertFalse(RedEyeState.isKeepScreenOn(app))
 
         RedEyeState.setAwake(app, true)
-        assertTrue(activity.toggleSwitch.isChecked)
+        assertEquals(RedEyeSwitchView.MODE_KERNEL, activity.modeSelector.selectedMode)
         assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        // Toggling Keep Screen On while awake dispatches ACTION_UPDATE_KEEP_SCREEN_ON to RedEyeService
-        activity.keepScreenOnSwitch.performClick()
+        // Select Step 2: Kernel + Screen -> updates keepScreenOn=true and dispatches ACTION_UPDATE_KEEP_SCREEN_ON
+        activity.modeSelector.selectMode(RedEyeSwitchView.MODE_SCREEN)
         val updateIntent = shadowOf(app).nextStartedService
         assertNotNull(updateIntent)
         assertEquals(RedEyeService.ACTION_UPDATE_KEEP_SCREEN_ON, updateIntent.action)
+        assertTrue(RedEyeState.isKeepScreenOn(app))
+        assertEquals(RedEyeSwitchView.MODE_SCREEN, activity.modeSelector.selectedMode)
 
-        activity.toggleSwitch.performClick()
+        // Select Step 0: Off -> stops RedEyeService and resets keepScreenOn=false
+        activity.modeSelector.selectMode(RedEyeSwitchView.MODE_OFF)
         val stopped = shadowOf(app).nextStoppedService
         assertNotNull(stopped)
+        assertFalse(RedEyeState.isKeepScreenOn(app))
 
         RedEyeState.setAwake(app, false)
-        assertFalse(activity.toggleSwitch.isChecked)
+        assertEquals(RedEyeSwitchView.MODE_OFF, activity.modeSelector.selectedMode)
     }
 
     @Test

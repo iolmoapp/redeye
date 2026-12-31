@@ -6,6 +6,9 @@
     <string name="status_sleep">Sleep Enabled</string>
     <string name="mode_kernel_awake">Kernel Awake</string>
     <string name="mode_kernel_screen_awake">Kernel + Screen</string>
+    <string name="mode_step_off">Off</string>
+    <string name="mode_step_kernel">Kernel</string>
+    <string name="mode_step_screen">+ Screen</string>
     <string name="a11y_enable_awake">Enable kernel stay awake</string>
     <string name="a11y_disable_awake">Disable kernel stay awake</string>
     <string name="a11y_cycle_mode">Cycle RedEye mode: Off, Kernel Awake, Kernel and Screen</string>

@@ -56,14 +56,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
 
         state.keepScreenOn = controller.isKeepScreenOnEnabled()
-        state.onToggleRequested = { [weak self] in
-            self?.toggleSleep()
+        state.onModeSelected = { [weak self] modeIndex in
+            guard let self else { return }
+            let mode: SleepMode = modeIndex == 2 ? .screen : (modeIndex == 1 ? .kernel : .off)
+            self.applyMode(mode)
+        }
+        state.onCycleRequested = { [weak self] in
+            self?.cycleMode()
         }
         state.onSetupRequested = { [weak self] in
             self?.runSetup()
-        }
-        state.onKeepScreenOnToggled = { [weak self] enabled in
-            self?.setKeepScreenOn(enabled)
         }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -209,7 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             window.backgroundColor = NSColor(red: 0.08, green: 0.085, blue: 0.105, alpha: 1.0)
             window.appearance = NSAppearance(named: .darkAqua)
             window.delegate = self
-            window.setContentSize(NSSize(width: 310, height: 416))
+            window.setContentSize(NSSize(width: 310, height: 356))
             window.center()
             dashboardWindow = window
         }

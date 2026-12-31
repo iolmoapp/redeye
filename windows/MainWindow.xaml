@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="RedEye"
         Width="338"
-        Height="448"
+        Height="386"
         WindowStartupLocation="CenterScreen"
         ResizeMode="NoResize"
         WindowStyle="None"
@@ -14,7 +14,7 @@
         <TaskbarItemInfo x:Name="TaskbarInfo">
             <TaskbarItemInfo.ThumbButtonInfos>
                 <ThumbButtonInfo x:Name="TaskbarToggleButton"
-                                 Description="Keep Awake"
+                                 Description="Cycle Mode (Off / Kernel / + Screen)"
                                  Click="TaskbarToggleButton_Click" />
             </TaskbarItemInfo.ThumbButtonInfos>
         </TaskbarItemInfo>
@@ -80,11 +80,11 @@
                 <TextBlock Text="✕" Foreground="#88FFFFFF" FontSize="12" />
             </Button>
 
-            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="24,18,24,18">
-                <!-- Mug hero graphic button -->
+            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="20,18,20,18">
+                <!-- Mug hero graphic button (cycles 3 modes) -->
                 <Button x:Name="MugButton"
                         Style="{StaticResource FlatIconButton}"
-                        Click="ToggleButton_Click"
+                        Click="MugButton_Click"
                         HorizontalAlignment="Center">
                     <Border x:Name="MugFrame"
                             Width="124" Height="124"
@@ -109,7 +109,7 @@
                            HorizontalAlignment="Center"
                            Margin="0,16,0,4" />
 
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,20">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,22">
                     <Ellipse x:Name="StatusDot"
                              Width="7" Height="7"
                              Fill="#44FFFFFF"
@@ -121,86 +121,71 @@
                                Foreground="#99FFFFFF" />
                 </StackPanel>
 
-                <!-- Tactile Toggle Switch Button -->
-                <Button x:Name="ToggleButton"
-                        Style="{StaticResource FlatIconButton}"
-                        Click="ToggleButton_Click"
-                        HorizontalAlignment="Center">
-                    <Border x:Name="ToggleTrack"
-                            Width="102" Height="52"
-                            CornerRadius="26"
-                            Background="#2B2E38"
-                            BorderBrush="#22FFFFFF"
-                            BorderThickness="1">
-                        <Grid>
-                            <Ellipse x:Name="ToggleThumb"
-                                     Width="42" Height="42"
-                                     Fill="White"
-                                     HorizontalAlignment="Left"
-                                     VerticalAlignment="Center"
-                                     Margin="4,0,0,0">
-                                <Ellipse.RenderTransform>
-                                    <TranslateTransform x:Name="ThumbTransform" X="0" />
-                                </Ellipse.RenderTransform>
-                                <Ellipse.Effect>
-                                    <DropShadowEffect BlurRadius="8" ShadowDepth="2" Opacity="0.35" Color="Black" />
-                                </Ellipse.Effect>
-                            </Ellipse>
-                        </Grid>
-                    </Border>
-                </Button>
+                <!-- 3-Step Segmented Mode Selector (Off | Kernel | + Screen) -->
+                <Border x:Name="ModeTrack"
+                        Width="264" Height="46"
+                        CornerRadius="23"
+                        Background="#22242D"
+                        BorderBrush="#1FFFFFFF"
+                        BorderThickness="1"
+                        Padding="4">
+                    <Grid>
+                        <!-- Sliding active segment indicator (84px per segment across 254px inner width) -->
+                        <Border x:Name="ModeThumb"
+                                Width="85" Height="36"
+                                CornerRadius="18"
+                                HorizontalAlignment="Left"
+                                VerticalAlignment="Center"
+                                Background="#26FFFFFF"
+                                BorderBrush="#28FFFFFF"
+                                BorderThickness="1">
+                            <Border.RenderTransform>
+                                <TranslateTransform x:Name="ModeThumbTransform" X="0" />
+                            </Border.RenderTransform>
+                        </Border>
 
-                <!-- Secondary Setting: Keep Screen On while RedEye is enabled -->
-                <Button x:Name="KeepScreenOnButton"
-                        Style="{StaticResource FlatIconButton}"
-                        Click="KeepScreenOnButton_Click"
-                        HorizontalAlignment="Center"
-                        Margin="0,20,0,0">
-                    <Border Width="252"
-                            CornerRadius="12"
-                            Background="#0EFFFFFF"
-                            BorderBrush="#1AFFFFFF"
-                            BorderThickness="1"
-                            Padding="14,10">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
-                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
-                                <TextBlock Text="Keep Screen On"
+
+                            <Button x:Name="ModeOffButton"
+                                    Grid.Column="0"
+                                    Style="{StaticResource FlatIconButton}"
+                                    Click="ModeOffButton_Click">
+                                <TextBlock x:Name="ModeOffLabel"
+                                           Text="Off"
+                                           FontSize="12.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="White" />
+                            </Button>
+
+                            <Button x:Name="ModeKernelButton"
+                                    Grid.Column="1"
+                                    Style="{StaticResource FlatIconButton}"
+                                    Click="ModeKernelButton_Click">
+                                <TextBlock x:Name="ModeKernelLabel"
+                                           Text="Kernel"
                                            FontSize="12.5"
                                            FontWeight="Medium"
-                                           Foreground="#E6FFFFFF" />
-                                <TextBlock Text="While RedEye is on"
-                                           FontSize="10.5"
-                                           Foreground="#7AFFFFFF"
-                                           Margin="0,2,0,0" />
-                            </StackPanel>
-                            <Border x:Name="KeepScreenOnTrack"
-                                    Grid.Column="1"
-                                    Width="42" Height="24"
-                                    CornerRadius="12"
-                                    Background="#303340"
-                                    BorderBrush="#1FFFFFFF"
-                                    BorderThickness="1"
-                                    VerticalAlignment="Center">
-                                <Grid>
-                                    <Ellipse x:Name="KeepScreenOnThumb"
-                                             Width="18" Height="18"
-                                             Fill="White"
-                                             HorizontalAlignment="Left"
-                                             VerticalAlignment="Center"
-                                             Margin="2,0,0,0">
-                                        <Ellipse.RenderTransform>
-                                            <TranslateTransform x:Name="KeepScreenOnThumbTransform" X="0" />
-                                        </Ellipse.RenderTransform>
-                                    </Ellipse>
-                                </Grid>
-                            </Border>
+                                           Foreground="#99FFFFFF" />
+                            </Button>
+
+                            <Button x:Name="ModeScreenButton"
+                                    Grid.Column="2"
+                                    Style="{StaticResource FlatIconButton}"
+                                    Click="ModeScreenButton_Click">
+                                <TextBlock x:Name="ModeScreenLabel"
+                                           Text="+ Screen"
+                                           FontSize="12.5"
+                                           FontWeight="Medium"
+                                           Foreground="#99FFFFFF" />
+                            </Button>
                         </Grid>
-                    </Border>
-                </Button>
+                    </Grid>
+                </Border>
 
                 <TextBlock x:Name="ErrorText"
                            Visibility="Collapsed"

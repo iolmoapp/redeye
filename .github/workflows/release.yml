@@ -287,20 +287,14 @@ jobs:
 
           Keep your Mac, Windows PC, Linux laptop, or Android device awake from a single click in your top bar, pull-down Quick Settings, or minimal toggle dashboard.
 
-          ### What's New in v1.3
-          - **3-Step Quick Toggle Everywhere (`Off → Kernel Awake → Kernel + Screen → Off`):**
-            - **macOS:** Control Center toggle (`RedEyeControls.appex` on macOS 26+), Desktop/Notification Center switch widget (macOS 14+), and Menu Bar click all cycle all 3 modes with distinct icons (`cup.and.saucer` → `cup.and.saucer.fill` → `sun.max.fill`) and live `IOPMAssertion` sync.
-            - **Android:** Quick Settings Tile (`RedEyeTileService`) and Home Screen Widget (`RedEyeAppWidgetProvider`) cycle all 3 modes (`Sleep Enabled` → `Kernel Awake` → `Kernel + Screen`) with 3-state icons and 3-position switch thumb.
-            - **Linux:** GNOME Shell Quick Settings toggle, KDE Plasma 6 widget, and `redeye --cycle` CLI cycle all 3 modes (`off` → `kernel` → `screen`).
-            - **Windows:** Desktop Switch Widget (`MiniWidgetWindow` 3-position thumb), Tray click, and Taskbar JumpList (`--cycle`) cycle all 3 modes.
-          - **Android — True Kernel `/dev/uinput` Power-Button Passthrough:**
-            - Replaced custom `screencap` capture with a persistent kernel `/system/bin/uinput` virtual `KEY_POWER` passthrough device (`redeye_pwr_passthrough`).
-            - Only a **standalone short Power click** (while screen is on) triggers Screen-Off Awake.
-            - **Power + Volume Down** (and any other multi-button combo) forwards real kernel `KEY_POWER` directly to Android/HyperOS for the **native screenshot animation, sound, and preview**.
-            - **Long-pressing Power** (held past 260 ms) forwards real kernel `KEY_POWER` with a guaranteed >=600 ms OS hold so Tasker / Button Mapper / Power menu fire natively without ever sleeping the phone.
-          - **Android — Unkillable Persistent Service & Notification (HyperOS 4 Hardening):**
-            - Adopted Paseolly's persistent foreground service structure: `android:stopWithTask="false"`, `FOREGROUND_SERVICE_IMMEDIATE`, `FLAG_NO_CLEAR`, `setDeleteIntent` instant dismiss recovery, 25s notification + wake-lock watchdog, `onTaskRemoved` + `AlarmManager` recovery (`RedEyeRecoveryReceiver`), persisted `awakeDesired` state, and automatic `POST_NOTIFICATIONS` grant via Shizuku so RedEye never randomly turns off while the screen is blanked.
-          - **CI Optimization:** Release workflows now detect changed platform directories and only rebuild platforms touched since the previous tag, carrying forward unchanged assets.
+          ### What's New in v1.4
+          - **Unified 3-Step Mode Selector Inside Every App (`Off · Kernel · + Screen`):**
+            - Replaced the old 2-state switch + separate *Keep Screen On* toggle row with a single animated 3-step segmented selector (`Off` | `Kernel` | `+ Screen`) inside the dashboard across **macOS**, **Android**, **Linux**, and **Windows** — matching the 3-step Control Center / Quick Settings / Desktop Widget controls.
+            - Click any step directly to jump to `Off`, `Kernel Awake`, or `Kernel + Screen`, or tap the hero mug to cycle through all 3 modes.
+          - **Included from v1.3:**
+            - 3-step Control Center / Quick Settings / Desktop Widget toggles across all 4 platforms.
+            - Android kernel `/dev/uinput` Power-button passthrough (`redeye_pwr_passthrough`) preserving native HyperOS screenshot animation and Tasker long-press Power while keeping standalone short-click Screen-Off Awake.
+            - Android Paseolly-style persistent foreground service & notification recovery (`stopWithTask=false`, `FOREGROUND_SERVICE_IMMEDIATE`, `FLAG_NO_CLEAR`, `deleteIntent` restore, 25s watchdog, `RedEyeRecoveryReceiver`, auto-granted `POST_NOTIFICATIONS`).
 
           ### Downloads
           - **macOS (Apple Silicon & Intel Universal):** `RedEye-macOS-Universal.dmg` (or `.zip`)

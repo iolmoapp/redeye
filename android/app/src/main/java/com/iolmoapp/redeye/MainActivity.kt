@@ -44,9 +44,7 @@ class MainActivity : Activity() {
     private lateinit var mugImage: ImageView
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
-    internal lateinit var toggleSwitch: RedEyeSwitchView
-    internal lateinit var keepScreenOnRow: LinearLayout
-    internal lateinit var keepScreenOnSwitch: RedEyeSwitchView
+    internal lateinit var modeSelector: RedEyeSwitchView
     internal lateinit var shizukuButton: TextView
     internal lateinit var shizukuStatusText: TextView
     internal lateinit var wakeScreenButton: TextView
@@ -70,9 +68,8 @@ class MainActivity : Activity() {
         refreshScreenOffUi()
     }
 
-    private val keepScreenOnListener: (Boolean) -> Unit = { keepOn ->
-        keepScreenOnSwitch.setChecked(keepOn, animate = true)
-        applyAwakeUi(RedEyeState.isAwake, animate = false)
+    private val keepScreenOnListener: (Boolean) -> Unit = {
+        applyAwakeUi(RedEyeState.isAwake, animate = true)
     }
 
     private val shizukuDozeListener: (Boolean) -> Unit = {
@@ -97,7 +94,6 @@ class MainActivity : Activity() {
         setContentView(buildContentView())
         configureSystemBars()
         applyAwakeUi(RedEyeState.isAwake, animate = false)
-        keepScreenOnSwitch.setChecked(RedEyeState.isKeepScreenOn(this), animate = false)
         refreshShizukuUi()
         refreshScreenOffUi()
         refreshTileAndBatteryHints()
@@ -118,7 +114,6 @@ class MainActivity : Activity() {
         RedEyeState.addDisplayBlankListener(displayBlankListener)
         ShizukuController.addStatusListener(shizukuStatusListener)
         applyAwakeUi(RedEyeState.isAwake, animate = false)
-        keepScreenOnSwitch.setChecked(RedEyeState.isKeepScreenOn(this), animate = false)
         refreshShizukuUi()
         refreshScreenOffUi()
         refreshTileAndBatteryHints()
@@ -207,7 +202,7 @@ class MainActivity : Activity() {
         mugFrame = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
-            setOnClickListener { RedEyeService.toggle(this@MainActivity) }
+            setOnClickListener { RedEyeService.cycleMode(this@MainActivity) }
         }
         mugImage = ImageView(this).apply {
             setImageResource(R.drawable.redeye_hero)
@@ -267,71 +262,13 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(6) }
         )
 
-        // Primary Toggle Switch
-        toggleSwitch = RedEyeSwitchView(this).apply {
-            onToggle = { RedEyeService.toggle(this@MainActivity) }
+        // 3-Step Mode Selector (Off · Kernel · + Screen)
+        modeSelector = RedEyeSwitchView(this).apply {
+            onModeSelected = { mode -> RedEyeService.setMode(this@MainActivity, mode) }
         }
         centerCol.addView(
-            toggleSwitch,
-            LinearLayout.LayoutParams(dp(112), dp(56)).apply { topMargin = dp(24) }
-        )
-
-        // Secondary Setting: Keep Screen On while RedEye is enabled
-        keepScreenOnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(12), dp(14), dp(12))
-            background = createSettingCardBackground()
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { toggleKeepScreenOnSetting() }
-        }
-        val keepScreenTextCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        val keepScreenTitle = TextView(this).apply {
-            text = getString(R.string.keep_screen_on_title)
-            setTextColor(Color.argb(235, 255, 255, 255))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        }
-        val keepScreenSub = TextView(this).apply {
-            text = getString(R.string.keep_screen_on_subtitle)
-            setTextColor(Color.argb(128, 255, 255, 255))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-        }
-        keepScreenTextCol.addView(keepScreenTitle)
-        keepScreenTextCol.addView(
-            keepScreenSub,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(2) }
-        )
-        keepScreenOnRow.addView(
-            keepScreenTextCol,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(12)
-            }
-        )
-        keepScreenOnSwitch = RedEyeSwitchView(
-            context = this,
-            widthDp = 50f,
-            heightDp = 28f,
-            a11yEnableRes = R.string.a11y_enable_keep_screen_on,
-            a11yDisableRes = R.string.a11y_disable_keep_screen_on
-        ).apply {
-            onToggle = { toggleKeepScreenOnSetting() }
-        }
-        keepScreenOnRow.addView(
-            keepScreenOnSwitch,
-            LinearLayout.LayoutParams(dp(50), dp(28))
-        )
-        centerCol.addView(
-            keepScreenOnRow,
-            LinearLayout.LayoutParams(dp(300), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(22)
-            }
+            modeSelector,
+            LinearLayout.LayoutParams(dp(300), dp(52)).apply { topMargin = dp(24) }
         )
 
         // Shizuku ADB permission / status control
@@ -513,21 +450,6 @@ class MainActivity : Activity() {
         return root
     }
 
-    private fun toggleKeepScreenOnSetting() {
-        val next = !RedEyeState.isKeepScreenOn(this)
-        RedEyeService.setKeepScreenOn(this, next)
-        keepScreenOnSwitch.setChecked(next, animate = true)
-        applyAwakeUi(RedEyeState.isAwake, animate = false)
-    }
-
-    private fun createSettingCardBackground(): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(16).toFloat()
-            setColor(Color.argb(14, 255, 255, 255))
-            setStroke(dp(1), Color.argb(26, 255, 255, 255))
-        }
-
     private fun createPillBackground(highlight: Boolean): GradientDrawable =
         GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -542,27 +464,36 @@ class MainActivity : Activity() {
         }
 
     private fun applyAwakeUi(awake: Boolean, animate: Boolean) {
-        toggleSwitch.setChecked(awake, animate)
+        val keepScreenOn = RedEyeState.isKeepScreenOn(this)
+        val mode = when {
+            !awake -> RedEyeSwitchView.MODE_OFF
+            keepScreenOn -> RedEyeSwitchView.MODE_SCREEN
+            else -> RedEyeSwitchView.MODE_KERNEL
+        }
+        modeSelector.setMode(mode, animate)
         ambientBg.setAwake(awake, animate)
 
-        val amber = Color.rgb(255, 171, 46)
-        val keepScreenOn = RedEyeState.isKeepScreenOn(this)
+        val accent = when (mode) {
+            RedEyeSwitchView.MODE_SCREEN -> Color.rgb(255, 212, 62)
+            RedEyeSwitchView.MODE_KERNEL -> Color.rgb(255, 171, 46)
+            else -> Color.argb(140, 255, 255, 255)
+        }
         statusLabel.text = getString(
-            when {
-                awake && keepScreenOn -> R.string.status_awake_screen_on
-                awake -> R.string.status_awake
+            when (mode) {
+                RedEyeSwitchView.MODE_SCREEN -> R.string.mode_kernel_screen_awake
+                RedEyeSwitchView.MODE_KERNEL -> R.string.mode_kernel_awake
                 else -> R.string.status_sleep
             }
         )
-        statusLabel.setTextColor(if (awake) amber else Color.argb(140, 255, 255, 255))
+        statusLabel.setTextColor(accent)
 
         statusDot.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(if (awake) amber else Color.argb(72, 255, 255, 255))
+            setColor(if (awake) accent else Color.argb(72, 255, 255, 255))
         }
 
         val matrix = ColorMatrix().apply {
-            setSaturation(if (awake) 1.12f else 0.15f)
+            setSaturation(if (awake) 1.14f else 0.15f)
         }
         mugImage.colorFilter = ColorMatrixColorFilter(matrix)
         mugImage.alpha = if (awake) 1.0f else 0.62f
@@ -573,12 +504,14 @@ class MainActivity : Activity() {
             setColor(Color.TRANSPARENT)
             setStroke(
                 dp(1),
-                if (awake) Color.argb(120, 255, 174, 56) else Color.argb(28, 255, 255, 255)
+                when (mode) {
+                    RedEyeSwitchView.MODE_SCREEN -> Color.argb(165, 255, 212, 62)
+                    RedEyeSwitchView.MODE_KERNEL -> Color.argb(120, 255, 174, 56)
+                    else -> Color.argb(28, 255, 255, 255)
+                }
             )
         }
-        mugFrame.contentDescription = getString(
-            if (awake) R.string.a11y_disable_awake else R.string.a11y_enable_awake
-        )
+        mugFrame.contentDescription = getString(R.string.a11y_cycle_mode)
     }
 
     private fun refreshScreenOffUi() {
