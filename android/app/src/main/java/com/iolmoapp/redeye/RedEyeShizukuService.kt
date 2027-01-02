@@ -324,28 +324,31 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
                 ShizukuPowerBridge.pingUserActivity(noChangeLights = blanked)
             }
 
-            // Every ~30s re-enforce Doze disable, package exemptions, and dropped Power-key grab against HyperOS 4 sweeps.
-            if (tickCount % WATCHDOG_REASSERT_EVERY_TICKS == 0) {
+            // Every 60s re-enforce Doze disable and dropped Power-key grab against HyperOS 4 sweeps.
+            if (tickCount % WATCHDOG_DOZE_REASSERT_TICKS == 0) {
                 if (dozeDisabledByUs.get() && !isDozeDisabled()) {
                     runCommand(4096, "dumpsys", "deviceidle", "unforce")
                     runCommand(4096, "dumpsys", "deviceidle", "disable")
                 }
-                protectedPackage.get()?.let { pkg ->
-                    refreshRollingExemptions(pkg)
-                }
-                refreshRollingExemptions(ShizukuController.SHIZUKU_PACKAGE)
-
                 if (powerKeyGrabDesired.get() && !powerKeyGrabber.isActive && DisplayPowerBridge.isSupported()) {
                     runCatching { powerKeyGrabber.start() }
                 }
             }
+
+            // Refresh 5-minute rolling exemptions every 180s in one batched shell invocation (~20x fewer forks).
+            if (tickCount % WATCHDOG_EXEMPTION_REFRESH_TICKS == 0) {
+                val pkgs = buildList {
+                    protectedPackage.get()?.let { add(it) }
+                    add(ShizukuController.SHIZUKU_PACKAGE)
+                }
+                refreshRollingExemptionsBatched(pkgs)
+            }
         }
     }
 
-    private fun refreshRollingExemptions(pkg: String) {
-        runCommand(4096, "dumpsys", "deviceidle", "whitelist", "+$pkg")
-        runCommand(4096, "cmd", "deviceidle", "tempwhitelist", "-d", TEMP_WHITELIST_MS.toString(), pkg)
-        runCommand(4096, "am", "set-standby-bucket", pkg, "active")
+    private fun refreshRollingExemptionsBatched(packages: List<String>) {
+        val script = buildBatchedRollingExemptionCommand(packages, TEMP_WHITELIST_MS) ?: return
+        runCommand(4096, "/system/bin/sh", "-c", script)
     }
 
     private fun runVolumeKeyMonitorLoop() {
@@ -463,7 +466,8 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
 
     internal companion object {
         private const val WATCHDOG_TICK_MS = 10_000L
-        private const val WATCHDOG_REASSERT_EVERY_TICKS = 3
+        private const val WATCHDOG_DOZE_REASSERT_TICKS = 6
+        private const val WATCHDOG_EXEMPTION_REFRESH_TICKS = 18
         private const val TEMP_WHITELIST_MS = 300_000L
 
         private val PACKAGE_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
@@ -471,6 +475,18 @@ class RedEyeShizukuService : IRedEyeShizukuService.Stub {
         fun sanitizePackageName(raw: String?): String? {
             if (raw.isNullOrBlank()) return null
             return raw.takeIf { PACKAGE_REGEX.matches(it) }
+        }
+
+        fun buildBatchedRollingExemptionCommand(
+            packages: List<String>,
+            tempWhitelistMs: Long = TEMP_WHITELIST_MS,
+        ): String? {
+            val cleanPkgs = packages.mapNotNull { sanitizePackageName(it) }.distinct()
+            if (cleanPkgs.isEmpty()) return null
+            val durationMs = tempWhitelistMs.coerceAtLeast(60_000L)
+            return cleanPkgs.joinToString("; ") { pkg ->
+                "cmd deviceidle tempwhitelist -d $durationMs $pkg; am set-standby-bucket $pkg active"
+            }
         }
 
         fun runCommand(maxOutputChars: Int = 4096, vararg args: String): CommandResult {

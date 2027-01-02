@@ -143,10 +143,16 @@ class RedEyeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val startedAsFgs = intent?.getBooleanExtra(EXTRA_STARTED_AS_FGS, false) == true
         when (intent?.action) {
             ACTION_STOP -> {
                 userStopped = true
                 RedEyeState.setAwakeDesired(this, false)
+                cancelServiceRecoveryAlarm(this)
+                if (startedAsFgs && !isForegroundActive) {
+                    ensureNotificationChannel()
+                    startForegroundCompat(forceNotify = false)
+                }
                 cleanupAwakeState(releaseShizuku = true)
                 stopForegroundNotification()
                 stopSelf()
@@ -170,6 +176,12 @@ class RedEyeService : Service() {
             ACTION_ENSURE_SERVICE, ACTION_RESTORE_NOTIFICATION, null -> {
                 // Recovery after OS kill / task swipe / notification dismiss: only resume if user left RedEye ON.
                 if (!RedEyeState.isAwakeDesired(this)) {
+                    // Satisfy Android's startForegroundService() contract before stopping so OS never throws ForegroundServiceDidNotStartInTimeException.
+                    if (startedAsFgs && !isForegroundActive) {
+                        ensureNotificationChannel()
+                        startForegroundCompat(forceNotify = false)
+                    }
+                    cancelServiceRecoveryAlarm(this)
                     stopForegroundNotification()
                     stopSelf()
                     return START_NOT_STICKY
@@ -227,6 +239,8 @@ class RedEyeService : Service() {
         isForegroundActive = false
         if (shouldRecover) {
             scheduleServiceRecoveryAlarm(DESTROY_RECOVERY_MS)
+        } else {
+            cancelServiceRecoveryAlarm(this)
         }
         super.onDestroy()
     }
@@ -314,6 +328,7 @@ class RedEyeService : Service() {
         RedEyeState.setPowerKeyGrabbed(this, false)
         RedEyeState.setAwake(this, false)
         if (releaseShizuku) {
+            cancelServiceRecoveryAlarm(this)
             ShizukuController.applyAwake(this, false, keepScreenOn = false)
         }
     }
@@ -447,12 +462,7 @@ class RedEyeService : Service() {
 
     private fun scheduleServiceRecoveryAlarm(delayMs: Long) {
         val alarmManager = getSystemService(AlarmManager::class.java) ?: return
-        val pi = PendingIntent.getBroadcast(
-            this,
-            RECOVERY_ALARM_REQUEST_CODE,
-            Intent(this, RedEyeRecoveryReceiver::class.java).setAction(ACTION_ENSURE_SERVICE),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val pi = recoveryAlarmPendingIntent(this, PendingIntent.FLAG_UPDATE_CURRENT) ?: return
         runCatching {
             alarmManager.setAndAllowWhileIdle(
                 AlarmManager.RTC_WAKEUP,
@@ -613,6 +623,7 @@ class RedEyeService : Service() {
         const val ACTION_NOTIFICATION_DISMISSED = "com.iolmoapp.redeye.ACTION_NOTIFICATION_DISMISSED"
         const val EXTRA_COLLAPSE_SHADE = "collapse_shade"
         const val EXTRA_DELAY_MS = "delay_ms"
+        const val EXTRA_STARTED_AS_FGS = "started_as_fgs"
         const val SHADE_COLLAPSE_DELAY_MS = 450L
 
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
@@ -688,6 +699,7 @@ class RedEyeService : Service() {
         fun stop(context: Context) {
             val appCtx = context.applicationContext
             RedEyeState.setAwakeDesired(appCtx, false)
+            cancelServiceRecoveryAlarm(appCtx)
             val stopped = appCtx.stopService(Intent(appCtx, RedEyeService::class.java))
             if (!stopped) {
                 RedEyeState.setDisplayBlanked(appCtx, false)
@@ -740,8 +752,26 @@ class RedEyeService : Service() {
             }
         }
 
+        private fun recoveryAlarmPendingIntent(context: Context, flags: Int): PendingIntent? =
+            PendingIntent.getBroadcast(
+                context.applicationContext,
+                RECOVERY_ALARM_REQUEST_CODE,
+                Intent(context.applicationContext, RedEyeRecoveryReceiver::class.java).setAction(ACTION_ENSURE_SERVICE),
+                flags or PendingIntent.FLAG_IMMUTABLE
+            )
+
+        internal fun cancelServiceRecoveryAlarm(context: Context) {
+            val appCtx = context.applicationContext
+            val pi = recoveryAlarmPendingIntent(appCtx, PendingIntent.FLAG_NO_CREATE) ?: return
+            runCatching {
+                appCtx.getSystemService(AlarmManager::class.java)?.cancel(pi)
+            }
+            runCatching { pi.cancel() }
+        }
+
         private fun dispatchServiceIntent(appCtx: Context, intent: Intent) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                intent.putExtra(EXTRA_STARTED_AS_FGS, true)
                 appCtx.startForegroundService(intent)
             } else {
                 appCtx.startService(intent)

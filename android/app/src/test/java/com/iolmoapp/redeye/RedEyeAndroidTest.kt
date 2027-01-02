@@ -889,6 +889,72 @@ class RedEyeAndroidTest {
         assertNull(RedEyeShizukuService.sanitizePackageName("invalid"))
     }
 
+    @Test
+    fun ensureServiceStartedAsFgsWhileOffPromotesBeforeStoppingToPreventCrash() {
+        RedEyeState.setAwakeDesired(app, false)
+        val ensureIntent = Intent(app, RedEyeService::class.java).apply {
+            action = RedEyeService.ACTION_ENSURE_SERVICE
+            putExtra(RedEyeService.EXTRA_STARTED_AS_FGS, true)
+        }
+        val controller = Robolectric.buildService(RedEyeService::class.java, ensureIntent)
+            .create()
+            .startCommand(0, 1)
+
+        val shadowService = shadowOf(controller.get())
+        // stopForeground(STOP_FOREGROUND_REMOVE) clears lastForegroundNotification in Robolectric;
+        // isForegroundStopped == true proves startForeground() succeeded before stopForegroundNotification().
+        assertTrue(
+            "Expected startForeground() -> stopForeground() before stopSelf() to satisfy Android FGS contract",
+            shadowService.isForegroundStopped
+        )
+        assertTrue("Expected service to stop itself when awakeDesired is false", shadowService.isStoppedBySelf)
+        assertFalse("Expected RedEye to remain asleep", RedEyeState.isAwake)
+
+        // Contrast: non-FGS ensure intent while OFF stops without entering foreground.
+        val nonFgsIntent = Intent(app, RedEyeService::class.java).apply {
+            action = RedEyeService.ACTION_ENSURE_SERVICE
+            putExtra(RedEyeService.EXTRA_STARTED_AS_FGS, false)
+        }
+        val nonFgsController = Robolectric.buildService(RedEyeService::class.java, nonFgsIntent)
+            .create()
+            .startCommand(0, 2)
+        val nonFgsShadow = shadowOf(nonFgsController.get())
+        assertFalse("Non-FGS stop should not enter foreground unnecessarily", nonFgsShadow.isForegroundStopped)
+        assertTrue(nonFgsShadow.isStoppedBySelf)
+    }
+
+    @Test
+    fun stopCancelsPendingRecoveryAlarmAndBatchesExemptionCommand() {
+        val startIntent = Intent(app, RedEyeService::class.java).apply {
+            action = RedEyeService.ACTION_START
+        }
+        val controller = Robolectric.buildService(RedEyeService::class.java, startIntent)
+            .create()
+            .startCommand(0, 1)
+        // Simulate task swipe scheduling a recovery alarm, then user stopping before it fires.
+        controller.get().onTaskRemoved(Intent())
+        val alarmManager = app.getSystemService(android.app.AlarmManager::class.java)
+        val shadowAlarm = shadowOf(alarmManager)
+        assertFalse("Expected recovery alarm scheduled on task removal", shadowAlarm.scheduledAlarms.isEmpty())
+
+        controller.get().onStartCommand(
+            Intent(app, RedEyeService::class.java).apply { action = RedEyeService.ACTION_STOP },
+            0,
+            2
+        )
+        assertTrue("Expected pending recovery alarm cancelled on ACTION_STOP", shadowAlarm.scheduledAlarms.isEmpty())
+
+        val cmd = RedEyeShizukuService.buildBatchedRollingExemptionCommand(
+            listOf("com.iolmoapp.redeye", "moe.shizuku.privileged.api", "bad; rm -rf /", "com.iolmoapp.redeye"),
+            300_000L
+        )
+        assertEquals(
+            "cmd deviceidle tempwhitelist -d 300000 com.iolmoapp.redeye; am set-standby-bucket com.iolmoapp.redeye active; " +
+                "cmd deviceidle tempwhitelist -d 300000 moe.shizuku.privileged.api; am set-standby-bucket moe.shizuku.privileged.api active",
+            cmd
+        )
+    }
+
     class FallbackTileService : RedEyeTileService() {
         var trampolineUsed = false
 
